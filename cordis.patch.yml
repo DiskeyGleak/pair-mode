@@ -1,0 +1,28 @@
+- insert:
+    - id: local-pair-mode
+      name: '@local/dsh-pair-mode'
+      config: {}
+    - id: preset-pair-worker
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pair-worker
+        name: Pair worker
+        description: File-only implementation worker managed by Pair Mode.
+        order: 90
+        plugins:
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: true
+              edit: true
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: local-pair-worker-policy
+            name: '@local/dsh-pair-mode'
+            config:
+              workerToolPolicy: true

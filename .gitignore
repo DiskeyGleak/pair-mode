@@ -1,0 +1,17 @@
+node_modules/
+.vite/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
+
+# The prebuilt OpenCode entry points ship with the plugin.
+opencode/dist/*
+!opencode/dist/gui-experimental.cjs

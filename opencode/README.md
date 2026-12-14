@@ -1,0 +1,109 @@
+# Pair Mode for OpenCode V2
+
+Pair Mode is an opt-in workflow for changes with a clear contract. A Lead plans, delegates scoped changes, inspects the actual diff, runs checks, and records acceptance. A Worker implements a brief in a native child session using its own provider, model, and variant.
+
+## Load and use
+
+Add the **`opencode` subdirectory of Pair Mode** to `plugins` in OpenCode's `opencode.json(c)`. Use the global config for the Desktop composer control, or project config for a server-only installation in one workspace.
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    { "package": "C:/path/to/pair-mode/opencode" }
+  ]
+}
+```
+
+In Desktop, open **Pair settings** from the command palette or the **Pair off** composer pill. Select the Lead and Worker models and their variants. These are models exposed by OpenCode; DeepSeek Harness provider IDs are not carried over. Settings edited in Desktop apply to the location where the settings page was opened.
+
+In the terminal or when using the server without the Desktop contribution, set the routes in the plugin entry's `options`. Use the exact IDs shown by OpenCode, with `#variant` only if the model offers it. For example:
+
+```jsonc
+{
+  "package": "C:/path/to/pair-mode/opencode",
+  "options": {
+    "lead": "openai/gpt-6.3-astra#high",
+    "worker": "deepseek/deepseek-flash#high",
+    "mode": "auto",
+    "maxParallel": 3,
+    "maxAttempts": 8,
+    "maxFixes": 2,
+    "checks": {
+      "unit": ["node", "--test", "tests/pagination.test.js"]
+    }
+  }
+}
+```
+
+Desktop saves routes, mode, notes and limits per location. `leadNote` and `workerNote` accept up to 400 characters each. Use the composer pill or `/pair on` in a root session and `/pair off` to exit. Routes, notes and mode are pinned until the next activation; limits apply to the next delegation. On exit, the previous model is restored if available and the session is still on the pinned Lead route.
+
+- **Auto** (default): the Lead chooses direct work or delegation based on quality and completion time.
+- **Economy**: the Lead prefers delegating well-defined work, but implements changes directly when briefing, review and retries would cost more or when the Lead already has the necessary context.
+- **Strict**: the file-tool hook requires delegation for implementation, except for an exact `pair_smart_fix` grant after the fix budget is exhausted.
+
+Auto and Economy have no per-edit or per-prompt line or call quotas. The Lead can use native edits, writes and multi-file patches within the workspace. All targets, including move destinations, must be free of active claims. Worker concurrency and retry settings apply separately.
+
+The defaults are **GPT‑6.3 Astra High** and **DeepSeek‑V4.1‑Flash‑1214 High**. DeepSeek serves [1214 via the rolling `deepseek-flash` ID](https://api-docs.deepseek.com/news/news261214.md), not a dated route. The role prompts in `prompts.js` ask the Worker to diagnose the symptom, parallelize independent reads, reuse existing code and look for false positives. Task details stay in the task message for [context caching](https://api-docs.deepseek.com/guides/kv_cache/). OpenCode handles [thinking and tool-call history](https://api-docs.deepseek.com/guides/thinking_mode/). The optional [OpenAI context cap](https://opencode.ai/docs/providers#context-limits) is an OpenCode setting, independent of Pair.
+
+`/pair status` records a model-free status note. The Desktop menu shows active work, the ten latest completed tasks, assigned Worker routes and last recorded check states. Root usage includes the **whole root session**, including work before Pair was enabled. Worker usage sums the most recent cumulative native usage recorded per child at settlement, including fixes. The fraction shows reporting coverage. Costs are OpenCode's reported USD values, not billing or estimated savings.
+
+## Workflow
+
+Use OpenCode's **Plan** agent for planning. Switch to an implementation agent to delegate. The Lead can use one `pair_run` call for a bounded change:
+
+```json
+{
+  "request_id": "pagination-01",
+  "task_key": "pagination",
+  "files": ["src/pagination.js"],
+  "inputs": ["tests/pagination.test.js"],
+  "objective": "Return a cursor only when another page exists.",
+  "constraints": "Keep the public response format and dependencies unchanged.",
+  "acceptance": "An empty page and the final full page both return a null cursor.",
+  "checks": ["unit"]
+}
+```
+
+1. `files` are exact writable paths; `inputs` are reference paths covered by the revision, not a read allowlist. Declare dependencies here. Workers may inspect other files for context. Empty or omitted `checks` select applicable defaults. Reusing the same `request_id` in this root retrieves the same task; a different contract with that ID is rejected. Reuse the `task_key` across genuine attempts to keep the shared attempt budget.
+2. `pair_run` waits for the child, runs selected checks and returns a receipt. A failing check can trigger a narrower fix in the same child. Automatic repair stops on repeated failure fingerprints, a Worker `pair_block` report, process errors, stale files or exhausted limits. To disable repair rounds set `maxFixes` to `0`.
+3. Start independent `pair_delegate` calls concurrently (normally two, leaving one slot for review). `pair_wait` joins new work and runs the same checks, review and automatic repairs as `pair_run`; use `task_id` to join just one job. `pair_fix` resumes the original child only if its route, instructions and scope still match. Turning Pair off does not cancel workers; use native controls. A pending queue acknowledgement keeps file claims until execution settles or cancellation is observed.
+4. `pair_result` takes `task_id` or `request_id`; `detail: true` expands the diff and adds inputs, elapsed time, reviewer usage and acceptance evidence. `pair_status` defaults to outstanding work and capacity; `detail: true` includes usage, first-pass counts, fixes and reviews. Reviewers consume slots and count toward usage, not implementation totals. Use `pair_verify` for stale receipts. It does not start automatic repairs.
+5. Inspect the actual diff, including untracked files, and run any additional integrated checks. `pair_accept` requires `task_id`, the reviewed `revision` from the receipt, and `evidence` describing the observed changes and results. A changed input or output, overlapping active writer, blocker or failed named check prevents acceptance. Reverify and review again after changes. Older tasks without a revision need `pair_verify` first. With no named checks, a manual acceptance remains labelled **unverified**.
+
+### Independent review and quick changes
+
+`review: "independent"` requires a fresh read-only child on the pinned Worker model, with the original contract and diff. Its only tools are read, glob, grep and `pair_verdict`. `auto` (default) requires it for multiple changed code files, 40+ added/removed code lines or missing code baselines. `lead` requests manual review only. Use independent review even on small high-risk changes. `changes` can trigger a repair within the same check/repair budget. A blocked or missing verdict cannot count as a pass. Review is revision-bound. Unrelated running jobs do not block acceptance; an active writer of a declared dependency does.
+
+Diffs compare against the pre-task state, including all repair rounds. No Git repository required. Baselines and briefs are held in memory (32 tasks, 512 KiB per snapshot), released at acceptance, and may be lost on reload. Binary, oversized and missing baselines are marked unavailable. Diff previews are capped at 3,000 characters (24,000 with detail). Read omitted regions directly. If a pending reviewer needs the original contract after reload, provide `brief` to `pair_verify`.
+
+`pair_quick_fix` takes `task_key`, `file`, `spec` and optional `checks`, `request_id`, `auto_accept`. The default is Lead acceptance. To opt in to automatic acceptance, the operator must also map the exact file to a trusted behavioral check in `projects[absoluteDirectory].quickAccept`. The check must pass, the complete diff must modify an existing file by at most 12 added/removed lines on the first attempt, and no peer review may be required. Syntax alone never qualifies.
+
+### Named checks
+
+Optional plugin settings for a specific location:
+
+```json
+{
+  "projects": {
+    "C:/code/example": {
+      "context": "Reuse existing adapters. Only the Lead runs live experiments.",
+      "python": "C:/code/example/.venv/Scripts/python.exe",
+      "checks": { "parser": [".venv/Scripts/python.exe", "-B", "-m", "unittest", "-q", "test_parser"] },
+      "checkFor": { "parser.py": "parser" }
+    }
+  }
+}
+```
+
+`context` supplies up to 1,200 characters of shared project conventions to fresh workers and reviewers. `checkFor` maps basenames, including their `test_` counterparts, to registered commands. `python` (also available globally) enables an isolated, non-executing `python-syntax` compile check of the declared `.py` files. Explicit nonempty `checks` replace these defaults.
+
+Configure `options.checks` in the plugin entry, using commands appropriate to the workspace. Each name maps to a fixed executable and literal arguments. Pair asks OpenCode to evaluate the Lead's `shell` permission on the command, then starts the process directly in the task directory without a shell. This is not the native shell tool or its command scanner. On Windows use an executable, not a `.cmd` shim. The direct process has a two-minute timeout. Use non-interactive checks that don't modify the working files. The check arguments can be included in a fix brief; keep credentials out of them.
+
+Pair records check names, exit codes, durations and a bounded-output fingerprint for failures. The revision covers the declared files and inputs, including missing files, not unrelated dependencies. The Lead remains responsible for integrated acceptance. `pair_result` rechecks the revision; the status menu shows historical records.
+
+Pair checks writes through the model's file tools. It is not a filesystem sandbox or transactional workspace, and it cannot take back text already streamed by the Lead. Native shell commands, other sessions, and external editors do not participate in Pair's file claims. Acceptance is a Lead record, not proof that the supplied checks were sufficient. Neither faster completion nor cost savings are implied by routing work to a second model.
+
+## Development
+
+Targets OpenCode V2, using plugin SDK **2.5.0**. Run `node --test` with Node 24 and Python 3 available as `python`. Run `npm install` then `npm run build` to rebuild both Desktop and server. Edit `plugin.js` and its modules, not the generated `server.js`. For server-only changes run `npm run build:server`. The bundled server avoids stale imported modules when OpenCode reloads the plugin.

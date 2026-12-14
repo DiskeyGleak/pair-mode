@@ -1,0 +1,10 @@
+* text=auto
+*.js text eol=lf
+*.jsx text eol=lf
+*.cjs text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+opencode/server.js linguist-generated=true
+opencode/dist/gui-experimental.cjs linguist-generated=true
