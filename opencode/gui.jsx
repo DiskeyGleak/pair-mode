@@ -5,15 +5,16 @@ import { Pair } from "./rpc.js"
 const words = {
   en: {
     title: "Pair Mode", on: "Pair on", off: "Pair off", enable: "Enable Pair Mode", disable: "Disable Pair Mode",
-    configure: "Pair settings", status: "Pair status", lead: "Lead", worker: "Worker", model: "Model",
-    variant: "Variant", default: "Model default", note: "Optional instructions", select: "Select a model",
-    limits: "Delegation limits", maxParallel: "Parallel workers", maxAttempts: "Attempts per task key",
+    configure: "Pair settings", status: "Pair status", lead: "Lead", worker: "Worker", reviewer: "Reviewer", model: "Model",
+    variant: "Variant", default: "Model default", followWorker: "Same as worker", note: "Optional instructions", select: "Select a model",
+    limits: "Delegation & review", maxParallel: "Parallel workers", maxAttempts: "Attempts per task key",
     maxFixes: "Fix rounds per worker", save: "Save", reload: "Reload", saved: "Pair settings saved",
     loading: "Loading Pair settings…", empty: "No delegated tasks", unset: "Not configured", error: "Pair Mode",
     hint: "Worker model and variant save immediately for the next launch. Running workers keep their settings. Save other edits below.",
-    changed: "Turn Pair off and back on for Lead, mode or instruction changes.",
+    changed: "Turn Pair off and back on for Lead, mode, default review or instruction changes.",
     nextWorker: "Next worker", workerSaved: "Saved for next launch", remaining: "repairs left",
     mode: "Delegation", auto: "Auto", economy: "Economy", strict: "Strict",
+    defaultReview: "Default review", reviewLead: "Lead review", reviewAuto: "Auto (large diffs)", reviewIndependent: "Independent",
     blocked: "Blocked", decision: "Decision needed", scope: "Scope change needed", environment: "Environment issue",
     busy: "The root session is busy.", starting: "Starting", running: "Working", review: "Worker done · awaiting review",
     accepted: "Accepted by Lead", failed: "Worker failed", interrupted: "Interrupted",
@@ -24,15 +25,16 @@ const words = {
   },
   ru: {
     title: "Парный режим", on: "Пара включена", off: "Пара выключена", enable: "Включить пару", disable: "Выключить пару",
-    configure: "Настройки пары", status: "Состояние пары", lead: "Ведущий", worker: "Исполнитель", model: "Модель",
-    variant: "Вариант", default: "По умолчанию для модели", note: "Дополнительные инструкции", select: "Выберите модель",
-    limits: "Лимиты делегирования", maxParallel: "Параллельных исполнителей", maxAttempts: "Попыток на ключ задачи",
+    configure: "Настройки пары", status: "Состояние пары", lead: "Ведущий", worker: "Исполнитель", reviewer: "Ревьюер", model: "Модель",
+    variant: "Вариант", default: "По умолчанию для модели", followWorker: "Как у исполнителя", note: "Дополнительные инструкции", select: "Выберите модель",
+    limits: "Делегирование и ревью", maxParallel: "Параллельных исполнителей", maxAttempts: "Попыток на ключ задачи",
     maxFixes: "Раундов исправлений на исполнителя", save: "Сохранить", reload: "Обновить", saved: "Настройки пары сохранены",
     loading: "Загрузка настроек пары…", empty: "Нет делегированных задач", unset: "Не настроено", error: "Парный режим",
     hint: "Модель и вариант исполнителя сохраняются сразу для следующего запуска. Запущенные задачи продолжают работу. Остальные изменения сохраните кнопкой внизу.",
-    changed: "Для смены ведущего, режима или инструкций выключите и снова включите пару.",
+    changed: "Для смены ведущего, режима, ревью по умолчанию или инструкций выключите и снова включите пару.",
     nextWorker: "Следующий исполнитель", workerSaved: "Сохранено для следующего запуска", remaining: "осталось исправлений",
     mode: "Делегирование", auto: "Авто", economy: "Экономный", strict: "Строгий",
+    defaultReview: "Ревью по умолчанию", reviewLead: "Ведущий", reviewAuto: "Авто (крупные правки)", reviewIndependent: "Независимое",
     blocked: "Приостановлено", decision: "Нужно решение", scope: "Нужно изменить границы", environment: "Ошибка окружения",
     busy: "Основная сессия занята.", starting: "Запуск", running: "В работе", review: "Исполнитель завершил · ждёт проверки",
     accepted: "Принято ведущим", failed: "Ошибка исполнителя", interrupted: "Прервано",
@@ -78,6 +80,29 @@ function Role({ ctx, role, draft, change, catalog, saving }) {
       <ui.SettingsRow title={t("note")}>
         <textarea aria-label={label("note")} style={{ width: "16rem" }} rows="2" maxLength="400"
           value={draft()[`${role}Note`]} disabled={saving()} onInput={(event) => change(`${role}Note`, event.currentTarget.value)} />
+      </ui.SettingsRow>
+    </ui.SettingsSection>
+  )
+}
+
+function ReviewerRole({ ctx, draft, change, catalog, saving }) {
+  const { ui, t } = ctx
+  const raw = () => draft().reviewer ?? ""
+  const selected = () => raw() ? raw().split("#") : ["", ""]
+  const available = () => catalog.find((item) => item.route === selected()[0])
+  const label = (field) => `${t("reviewer")} · ${t(field)}`
+  return (
+    <ui.SettingsSection title={t("reviewer")}>
+      <ui.SettingsRow title={t("model")}>
+        <ui.Select label={label("model")} value={selected()[0]} placeholder={selected()[0] || t("followWorker")}
+          options={[{ value: "", label: t("followWorker") }, ...catalog.map((item) => ({ value: item.route, label: `${item.name} (${item.route})` }))]}
+          onChange={(route) => change("reviewer", route)} disabled={saving()} />
+      </ui.SettingsRow>
+      <ui.SettingsRow title={t("variant")}>
+        <ui.Select label={label("variant")} value={selected()[1] ?? ""} placeholder={selected()[1] || t("default")}
+          options={[{ value: "", label: t("default") }, ...(available()?.variants ?? []).map((id) => ({ value: id, label: id }))]}
+          onChange={(id) => change("reviewer", selected()[0] ? `${selected()[0]}${id ? `#${id}` : ""}` : "")}
+          disabled={saving() || !available()} />
       </ui.SettingsRow>
     </ui.SettingsSection>
   )
@@ -139,11 +164,21 @@ function Settings({ ctx, session: target, onSaved }) {
         <For each={["lead", "worker"]}>{(role) =>
           <Role ctx={ctx} role={role} draft={fields} change={update} catalog={fields().models} saving={() => saving() || loading()} />
         }</For>
+        <ReviewerRole ctx={ctx} draft={fields} change={update} catalog={fields().models} saving={() => saving() || loading()} />
         <ui.SettingsSection title={t("limits")}>
           <ui.SettingsRow title={t("mode")}>
             <ui.Select label={t("mode")} value={fields().mode ?? "auto"}
               options={["auto", "economy", "strict"].map((value) => ({ value, label: t(value) }))}
               onChange={(mode) => update("mode", mode)} disabled={saving() || loading()} />
+          </ui.SettingsRow>
+          <ui.SettingsRow title={t("defaultReview")}>
+            <ui.Select label={t("defaultReview")} value={fields().defaultReview ?? "lead"}
+              options={[
+                { value: "lead", label: t("reviewLead") },
+                { value: "auto", label: t("reviewAuto") },
+                { value: "independent", label: t("reviewIndependent") },
+              ]}
+              onChange={(defaultReview) => update("defaultReview", defaultReview)} disabled={saving() || loading()} />
           </ui.SettingsRow>
           <For each={[["maxParallel", 1, 8], ["maxAttempts", 1, 64], ["maxFixes", 0, 10]]}>{([key, min, max]) =>
             <ui.SettingsRow title={t(key)}>
@@ -259,6 +294,7 @@ export default Plugin.define({
             { id: "mode", label: ctx.t("mode"), detail: ctx.t(view.mode ?? "auto") },
             { id: "lead", label: ctx.t("lead"), detail: view.lead || ctx.t("unset") },
             { id: "worker", label: ctx.t("nextWorker"), detail: view.worker || ctx.t("unset") },
+            ...(view.reviewer && view.reviewer !== view.worker ? [{ id: "reviewer", label: ctx.t("reviewer"), detail: view.reviewer }] : []),
             ...(view.stats ? [
               { id: "slots", label: ctx.t("slots"), detail: String(view.slots) },
               { id: "firstPass", label: ctx.t("firstPass"), detail: `${view.stats.firstPass} / ${view.stats.accepted}` },

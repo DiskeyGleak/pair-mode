@@ -35,7 +35,7 @@ export function commands(options = {}) {
   }))
 }
 
-export function contract(input, directory, catalog, checkFor = {}) {
+export function contract(input, directory, catalog, checkFor = {}, defaultReview = "lead") {
   const key = taskKey(input.task_key)
   const files = input.files
   const paths = fileScope(directory, files)
@@ -57,7 +57,7 @@ export function contract(input, directory, catalog, checkFor = {}) {
   if (request !== null && (typeof request !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(request))) {
     throw new PairError("Use a request ID of 1–64 letters, digits, underscores or hyphens.")
   }
-  const review = input.review ?? "auto"
+  const review = input.review ?? defaultReview
   if (!["auto", "independent", "lead"].includes(review)) throw new PairError("Invalid review policy.")
   const selected = [...checks]
   if (!checks.length) {
@@ -72,18 +72,16 @@ export function contract(input, directory, catalog, checkFor = {}) {
     if (selected.length > 8) throw new PairError("Choose up to eight named checks explicitly for this scope.")
   }
   const checkConfig = digest(selected.map((name) => checkVector(name, catalog, files)))
-  const fingerprint = digest({ key, paths, readPaths, checks: selected, checkConfig, spec, ...(review !== "auto" && { review }) })
+  const fingerprint = digest({ key, paths, readPaths, checks: selected, checkConfig, spec, review })
   return { spec, fields: { key, files, paths, inputs, readPaths, checks: selected, checkConfig, request, fingerprint, review } }
 }
 
 // Hash exact working files (including untracked files and absent paths).
 // Re-resolve at each boundary so a changed junction cannot redirect a read.
-export async function revision(task) {
-  const files = [...task.files, ...(task.inputs ?? [])]
-  const expected = [...task.paths, ...(task.readPaths ?? [])]
+async function hashFiles(directory, files, expected) {
   const hashes = []
   for (const [index, file] of files.entries()) {
-    const [path] = fileScope(task.directory, [file])
+    const [path] = fileScope(directory, [file])
     if (path !== expected[index]) throw new PairError("The task's filesystem scope changed.")
     const hash = createHash("sha256")
     try {
@@ -94,8 +92,27 @@ export async function revision(task) {
       hashes.push(null)
     }
   }
-  return digest([expected, hashes])
+  return hashes
 }
+
+export async function revisions(task) {
+  const fileHashes = await hashFiles(task.directory, task.files, task.paths)
+  const inputFiles = task.inputs ?? []
+  const inputExpected = task.readPaths ?? []
+  const inputHashes = inputFiles.length ? await hashFiles(task.directory, inputFiles, inputExpected) : []
+  const expected = [...task.paths, ...inputExpected]
+  return {
+    combined: digest([expected, [...fileHashes, ...inputHashes]]),
+    files: digest([task.paths, fileHashes]),
+    inputs: digest([inputExpected, inputHashes]),
+  }
+}
+
+export async function revision(task) {
+  return (await revisions(task)).combined
+}
+
+const stripAnsi = (text) => text.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").replaceAll("\0", "")
 
 export async function runCheck(ctx, tool, name, argv, directory) {
   const resource = argv.map((arg) => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(" ")
@@ -112,24 +129,32 @@ export async function runCheck(ctx, tool, name, argv, directory) {
       stdio: ["ignore", "pipe", "pipe"],
     })
     let error = null
-    // Keep diagnostics out of storage and prompts; use a bounded digest to
-    // stop repeated repairs. The worker can reproduce the command locally.
+    // Hash head for failure deduplication and keep a bounded sanitized tail
+    // in memory so workers see tracebacks without re-running the check.
     const hash = createHash("sha256")
     let remaining = 4096
+    let tail = ""
+    const maxTail = 2048
     for (const stream of [child.stdout, child.stderr]) {
       stream.on("data", (chunk) => {
         const part = chunk.subarray(0, remaining)
         if (part.length) hash.update(part)
         remaining -= part.length
+        const text = stripAnsi(chunk.toString("utf8"))
+        if (text) {
+          tail = (tail + text).slice(-maxTail)
+        }
       })
     }
     child.on("error", (issue) => { error = issue.code || "error" })
     child.once("close", (code, killed) => {
       const problem = signal.aborted ? "stopped" : error || killed
+      const excerpt = code !== 0 && tail.trim() ? tail.trim() : undefined
       resolve({
         name, code, ms: Date.now() - start,
         ...(problem ? { error: problem } : {}),
         ...(code !== 0 ? { fingerprint: digest([name, code, hash.digest("hex")]) } : {}),
+        ...(excerpt ? { output: excerpt } : {}),
       })
     })
   })

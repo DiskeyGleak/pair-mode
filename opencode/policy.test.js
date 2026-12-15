@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { editInput, exactReplacement, fileKey, fileScope, leadFiles, leadPatchInput, modelRef, sameRoute, settings, workerPatchFiles } from "./policy.js"
+import { editInput, exactReplacement, fileKey, fileScope, isThirdPartyPath, leadFiles, leadPatchInput, modelRef, sameRoute, settings, workerPatchFiles } from "./policy.js"
 
 test("OpenCode's implicit default variant does not mask a real route change", () => {
   const model = { providerID: "test", id: "worker", enabled: true, capabilities: { tools: true }, variants: [{ id: "high" }] }
@@ -13,6 +13,17 @@ test("OpenCode's implicit default variant does not mask a real route change", ()
   assert.throws(() => modelRef("test/worker#missing", [model], "Worker"), /not available/)
   assert.throws(() => modelRef("other/worker", [model], "Worker"), /not available/)
   assert.equal(settings({ worker: "test/worker#default" }).worker, "test/worker")
+  assert.equal(settings({}).defaultReview, "lead")
+  assert.equal(settings({}).reviewer, "")
+  assert.equal(settings({ reviewer: "test/worker#default", defaultReview: "auto" }).reviewer, "test/worker")
+  assert.throws(() => settings({ defaultReview: "invalid" }), /default review/)
+  assert.throws(() => settings({ reviewer: "bad route" }), /reviewer/)
+})
+
+test("third-party path guard blocks .venv, node_modules, and site-packages for reviewers", () => {
+  assert.equal(isThirdPartyPath("/repo", { path: ".venv/Lib/site-packages/uiautomation.py" }), true)
+  assert.equal(isThirdPartyPath("/repo", { pattern: "**/node_modules/**" }), true)
+  assert.equal(isThirdPartyPath("/repo", { filePath: "/repo/src/app.py" }), false)
 })
 
 test("file claims resolve aliases to one exact path, including new files", (t) => {

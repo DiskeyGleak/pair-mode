@@ -6,20 +6,27 @@ export const limits = {
   maxAttempts: [1, 64, 8],
   maxFixes: [0, 10, 2],
 }
+export const reviewLimits = { initial: 16, followup: 8 }
+export const reviewVerdictMax = 2500
 
 export const workerAgent = "pair-worker"
 export const reviewerAgent = "pair-reviewer"
 export const reviewerTools = new Set(["read", "glob", "grep", "pair_verdict"])
+export const reviewerInspectTools = new Set(["read", "glob", "grep"])
 export const workerTools = new Set(["read", "glob", "grep", "edit", "write", "patch", "shell", "pair_block"])
 export const mutations = new Set(["edit", "write", "patch", "apply_patch", "multiedit"])
 export const active = (task) => ["starting", "queued", "running"].includes(task.status)
+
+const ignoredReviewDirs = new Set([".venv", "venv", "node_modules", "site-packages", "__pycache__", ".git", ".tox", ".mypy_cache", ".pytest_cache"])
 
 export class PairError extends Error {}
 
 export function settings(input = {}) {
   const mode = input.mode ?? "auto"
   if (!["auto", "economy", "strict"].includes(mode)) throw new PairError("Choose auto, economy or strict delegation.")
-  const result = { mode }
+  const defaultReview = input.defaultReview ?? "lead"
+  if (!["lead", "auto", "independent"].includes(defaultReview)) throw new PairError("Choose lead, auto or independent default review.")
+  const result = { mode, defaultReview }
   for (const role of ["lead", "worker"]) {
     const route = input[role] ?? (role === "lead" ? "openai/gpt-6.3-astra#high" : "deepseek/deepseek-flash#high")
     const note = input[`${role}Note`] ?? ""
@@ -32,6 +39,11 @@ export function settings(input = {}) {
     result[role] = route.endsWith("#default") ? route.slice(0, -8) : route
     result[`${role}Note`] = note.trim()
   }
+  const reviewer = input.reviewer ?? ""
+  if (typeof reviewer !== "string" || (reviewer && !/^[^\s/#]+\/[^\s#]+(?:#[^\s/#]+)?$/.test(reviewer))) {
+    throw new PairError("reviewer: use provider/model, provider/model#variant, or leave blank to follow worker.")
+  }
+  result.reviewer = reviewer.endsWith("#default") ? reviewer.slice(0, -8) : reviewer
   for (const [name, [min, max, fallback]] of Object.entries(limits)) {
     const value = input[name] ?? fallback
     if (!Number.isSafeInteger(value) || value < min || value > max) {
@@ -40,6 +52,23 @@ export function settings(input = {}) {
     result[name] = value
   }
   return result
+}
+
+export function isThirdPartyPath(directory, input) {
+  const candidates = [input?.filePath, input?.file_path, input?.path, input?.pattern]
+    .filter((value) => typeof value === "string" && value.trim())
+  for (const raw of candidates) {
+    const normalized = raw.replaceAll("\\", "/")
+    const parts = normalized.split("/")
+    if (parts.some((part) => ignoredReviewDirs.has(part.toLowerCase()))) return true
+    if (directory && !raw.includes("*") && !raw.includes("?")) {
+      try {
+        const rel = relative(resolve(directory), resolve(directory, raw)).replaceAll("\\", "/")
+        if (rel.split("/").some((part) => ignoredReviewDirs.has(part.toLowerCase()))) return true
+      } catch { /* ignore */ }
+    }
+  }
+  return false
 }
 
 export function modelRef(route, models, role) {

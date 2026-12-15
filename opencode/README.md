@@ -25,7 +25,9 @@ In the terminal or when using the server without the Desktop contribution, set t
   "options": {
     "lead": "openai/gpt-6.3-astra#high",
     "worker": "deepseek/deepseek-flash#high",
+    "reviewer": "deepseek/deepseek-flash#medium",
     "mode": "auto",
+    "defaultReview": "lead",
     "maxParallel": 3,
     "maxAttempts": 8,
     "maxFixes": 2,
@@ -73,9 +75,11 @@ Use OpenCode's **Plan** agent for planning. Switch to an implementation agent to
 
 ### Independent review and quick changes
 
-`review: "independent"` requires a fresh read-only child on the current Worker model, with the original contract and diff. Its only tools are read, glob, grep and `pair_verdict`. `auto` (default) requires it for multiple changed code files, 40+ added/removed code lines or missing code baselines. `lead` requests manual review only. Use independent review even on small high-risk changes. `changes` can trigger a repair within the same check/repair budget. A blocked or missing verdict cannot count as a pass. Review is revision-bound. Unrelated running jobs do not block acceptance; an active writer of a declared dependency does.
+`defaultReview` defaults to `"lead"`: the Lead inspects the returned diff (up to 6,000 characters in compact receipts, 24,000 with `detail`), makes small direct tweaks in `auto`/`economy` mode when cheaper than another worker round-trip, and accepts via `pair_accept(task_id, revision, evidence)` or `pair_accept(task_id, evidence, verify=true)`.
 
-Diffs compare against the pre-task state, including all repair rounds. No Git repository required. Baselines and briefs are held in memory (32 tasks, 512 KiB per snapshot), released at acceptance, and may be lost on reload. Binary, oversized and missing baselines are marked unavailable. Diff previews are capped at 3,000 characters (24,000 with detail). Read omitted regions directly. If a pending reviewer needs the original contract after reload, provide `brief` to `pair_verify`.
+`review: "independent"` runs a read-only reviewer child (using `reviewer` route, or `worker` if blank) with the contract, check results, and either an inline diff (<= 4,000 characters) or compact line-range diffstat. Its tools are `read`, `glob`, `grep` (capped at 16 calls on initial review, 8 on follow-ups; third-party dirs like `.venv`/`node_modules`/`site-packages` excluded) and `pair_verdict` (report <= 2,500 chars). Follow-up repair rounds reuse the same reviewer session with only the incremental diff since the last review for KV-cache efficiency. `review: "auto"` triggers independent review only for large/broad changes (4+ code files, 150+ changed code lines, 80+ lines without behavioral checks, or unavailable baselines). Input-only changes re-run checks without discarding a passing peer verdict on unchanged output files. A manual Lead `pair_fix` after a passing peer review defaults to Lead verification unless `review: "independent"` is requested.
+
+Diffs compare against the pre-task state (and the last reviewed snapshot for incremental reviews). Task briefs are persisted in the ledger so reviews survive plugin reloads; file baselines remain in memory (32 tasks, 512 KiB per snapshot) and fall back to direct file reads if evicted. Failed checks pass a bounded sanitized tail of stdout/stderr to the worker so it does not waste a turn re-running the check just to see the traceback.
 
 `pair_quick_fix` takes `task_key`, `file`, `spec` and optional `checks`, `request_id`, `auto_accept`. The default is Lead acceptance. To opt in to automatic acceptance, the operator must also map the exact file to a trusted behavioral check in `projects[absoluteDirectory].quickAccept`. The check must pass, the complete diff must modify an existing file by at most 12 added/removed lines on the first attempt, and no peer review may be required. Syntax alone never qualifies.
 
