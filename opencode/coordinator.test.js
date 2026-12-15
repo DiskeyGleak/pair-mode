@@ -641,3 +641,110 @@ test("large input file injects a compact symbol map into the initial worker brie
   assert.match(prompts[0].text, /L1: Router/)
   assert.match(prompts[0].text, /L2: route\(self, goal\)/)
 })
+
+test("pair_scout runs a read-only scout child, injects symbol maps, and returns a concise brief without polluting jobs", async (t) => {
+  const { pair, ctx, children, prompts, write, finish } = await fixture(t)
+  const bigPy = ["class Engine:", "    def run(self):", "        pass", ...Array.from({ length: 300 }, (_, i) => `# pad ${i} ${"x".repeat(25)}`)].join("\n")
+  write(bigPy, "engine.py")
+  ctx.session.context = ({ sessionID }) => [{ type: "assistant", content: [{ type: "text", text: `Scout brief for ${sessionID}: Engine.run at L2.` }] }]
+  ctx.session.wait = ({ sessionID }) => {
+    assert.equal(children.get(sessionID).agent, "pair-scout")
+    finish(sessionID)
+  }
+  const res = await pair.scout({ question: "Where is Engine.run defined?", paths: ["engine.py"] }, tool())
+  assert.equal(res.status, "scouted")
+  assert.match(res.summary, /Engine\.run at L2/)
+  assert.match(prompts[0].text, /L1: Engine/)
+  const view = await pair.status("sesA")
+  assert.equal(view.total, 0)
+  assert.equal(view.stats.scouts, 1)
+  await assert.rejects(pair.scout({ question: "Bad path", paths: ["../outside.py"] }, tool()), /outside/)
+})
+
+test("pair_batch executes a dependency DAG in one call, serializes overlapping files, chains warm workers, and auto-accepts", async (t) => {
+  const { pair, ctx, prompts, write, finish } = await fixture(t, {
+    maxParallel: 2,
+    checks: { ok: [process.execPath, "--version"] },
+  })
+  const order = []
+  ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "lean context" }] }]
+  ctx.session.wait = ({ sessionID }) => {
+    const lastPrompt = prompts.findLast((p) => p.sessionID === sessionID)
+    order.push(lastPrompt.text.match(/task ([a-z0-9-]+)|contract "([a-z0-9-]+)"/)?.[1] ?? lastPrompt.text.match(/contract "([a-z0-9-]+)"/)?.[1])
+    write("ok\n", "a.txt")
+    write("ok\n", "b.txt")
+    finish(sessionID)
+  }
+  const out = await pair.batch({
+    batch_id: "m1",
+    tasks: [
+      { task_key: "first", files: ["a.txt"], objective: "Create a", constraints: "None", acceptance: "a exists", checks: ["ok"] },
+      { task_key: "independent", files: ["b.txt"], objective: "Create b", constraints: "None", acceptance: "b exists", checks: ["ok"] },
+      { task_key: "followup", after: ["first"], files: ["a.txt"], objective: "Refine a", constraints: "None", acceptance: "a updated", checks: ["ok"] },
+    ],
+  }, tool())
+  assert.equal(out.totals.total, 3)
+  assert.equal(out.totals.accepted, 3)
+  assert.equal(out.totals.needsAttention, 0)
+  assert.equal(out.totals.skipped, 0)
+  assert.equal(out.accepted.length, 3)
+  // Followup ran AFTER first and chained onto first's warm worker session
+  const followupRow = out.accepted.find((r) => r.key === "followup")
+  const firstRow = out.accepted.find((r) => r.key === "first")
+  assert.equal(followupRow.continuedFrom, firstRow.id)
+  assert.ok(order.indexOf("first") < order.indexOf("followup"))
+  // All 3 tasks are accepted in ledger
+  const view = await pair.status("sesA")
+  assert.equal(view.stats.accepted, 3)
+})
+
+test("pair_batch rejects dependency cycles and skips downstream dependents when an upstream task fails", async (t) => {
+  const { pair } = await fixture(t, {
+    maxFixes: 0,
+    checks: { fail: [process.execPath, "-e", "console.error('BOOM'); process.exit(1)"], ok: [process.execPath, "--version"] },
+  })
+  await assert.rejects(pair.batch({
+    tasks: [
+      { task_key: "a", after: ["b"], files: ["a.txt"], objective: "A", constraints: "C", acceptance: "OK" },
+      { task_key: "b", after: ["a"], files: ["b.txt"], objective: "B", constraints: "C", acceptance: "OK" },
+    ],
+  }, tool()), /cycle/)
+
+  const out = await pair.batch({
+    tasks: [
+      { task_key: "broken", files: ["a.txt"], objective: "Fail", constraints: "C", acceptance: "OK", checks: ["fail"] },
+      { task_key: "downstream", after: ["broken"], files: ["c.txt"], objective: "Depends on broken", constraints: "C", acceptance: "OK", checks: ["ok"] },
+      { task_key: "unrelated", files: ["b.txt"], objective: "Succeeds", constraints: "C", acceptance: "OK", checks: ["ok"] },
+    ],
+  }, tool())
+  assert.equal(out.totals.accepted, 1)
+  assert.equal(out.totals.needsAttention, 1)
+  assert.equal(out.totals.skipped, 1)
+  assert.equal(out.accepted[0].key, "unrelated")
+  assert.equal(out.needsAttention[0].key, "broken")
+  assert.match(out.needsAttention[0].failureOutput, /BOOM/)
+  assert.equal(out.skipped[0].key, "downstream")
+  assert.match(out.skipped[0].reason, /broken/)
+})
+
+test("batch pair_accept accepts multiple tasks in one call and surfaces contextHint when Lead context is large", async (t) => {
+  const { pair, ctx, write } = await fixture(t)
+  write("1", "a.txt")
+  write("2", "b.txt")
+  const a = await pair.run({ ...request, request_id: "ba", task_key: "ba", files: ["a.txt"], inputs: [] }, tool())
+  const b = await pair.run({ ...request, request_id: "bb", task_key: "bb", files: ["b.txt"], inputs: [] }, tool())
+  ctx.session.context = ({ sessionID }) => sessionID === "sesA"
+    ? [{ type: "assistant", content: [{ type: "text", text: "x".repeat(600_000) }] }]
+    : []
+  const res = await pair.accept("sesA", "build", {
+    evidence: "Reviewed both a.txt and b.txt outputs.",
+    tasks: [
+      { task_id: a.id, revision: a.revision },
+      { task_id: b.id, revision: b.revision },
+    ],
+  }, false, tool())
+  assert.equal(res.accepted.length, 2)
+  assert.equal(res.accepted[0].status, "accepted")
+  assert.equal(res.accepted[1].status, "accepted")
+  assert.match(res.contextHint, /~150K tokens/)
+})

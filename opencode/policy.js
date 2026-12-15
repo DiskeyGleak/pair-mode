@@ -7,14 +7,18 @@ export const limits = {
   maxFixes: [0, 10, 2],
 }
 export const reviewLimits = { initial: 16, followup: 8 }
+export const scoutLimits = { maxCalls: 14 }
 export const workerLimits = { softNudge: 25, warnNudge: 40, hardCap: 55 }
 export const reviewVerdictMax = 2500
 export const compactThresholdChars = 480_000
 export const warmReuseMaxChars = 400_000
+export const leadContextWarnChars = 560_000
 
 export const workerAgent = "pair-worker"
 export const reviewerAgent = "pair-reviewer"
+export const scoutAgent = "pair-scout"
 export const reviewerTools = new Set(["read", "glob", "grep", "pair_verdict"])
+export const scoutTools = new Set(["read", "glob", "grep"])
 export const reviewerInspectTools = new Set(["read", "glob", "grep"])
 export const workerTools = new Set(["read", "glob", "grep", "edit", "write", "patch", "shell", "pair_block"])
 export const mutations = new Set(["edit", "write", "patch", "apply_patch", "multiedit"])

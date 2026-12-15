@@ -3,15 +3,16 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { claimed, coordinator, data, workerFor } from "./coordinator.js"
 import {
   active, brief, editInput, exactReplacement, fileKey, isThirdPartyPath, leadFiles, leadPatchInput, mutations, PairError,
-  reviewerAgent, reviewerInspectTools, reviewerTools, reviewLimits, reviewVerdictMax, sameRoute, workerAgent, workerLimits, workerPatchFiles, workerTools,
+  reviewerAgent, reviewerInspectTools, reviewerTools, reviewLimits, reviewVerdictMax, sameRoute, scoutAgent, scoutLimits,
+  scoutTools, workerAgent, workerLimits, workerPatchFiles, workerTools,
 } from "./policy.js"
-import { leadPrompt, reviewerPrompt, workerPrompt } from "./prompts.js"
+import { leadPrompt, reviewerPrompt, scoutPrompt, workerPrompt } from "./prompts.js"
 import { object, Pair, string } from "./rpc.js"
 import { appendResultNote, capShellOutput, dedupeReadResult } from "./shaping.js"
 
-const pairTools = new Set(["pair_run", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"])
+const pairTools = new Set(["pair_run", "pair_batch", "pair_scout", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"])
 const delegation = new Set(["subagent", "task", "workflow"])
-const managed = (agent) => agent === workerAgent || agent === reviewerAgent
+const managed = (agent) => agent === workerAgent || agent === reviewerAgent || agent === scoutAgent
 const json = (value) => ({ content: typeof value === "string" ? value : JSON.stringify(value) })
 const deny = (message) => { throw new ToolError({ message }) }
 
@@ -36,6 +37,7 @@ export default Plugin.define({
     const grants = new Map()
     const fallbacks = new Map()
     const reviewCalls = new Map()
+    const scoutCalls = new Map()
     const workerCalls = new Map()
     const workerNudges = new Map()
     const seenReads = new Map()
@@ -45,6 +47,14 @@ export default Plugin.define({
         agent.mode = "subagent"
         agent.hidden = true
         agent.description = "Pair Mode's independent read-only reviewer."
+        agent.permissions = [...agent.permissions, ...["shell", "edit", "execute", "subagent", "external_directory"].map((action) => ({
+          action, resource: "*", effect: "deny",
+        }))]
+      })
+      editor.update(scoutAgent, (agent) => {
+        agent.mode = "subagent"
+        agent.hidden = true
+        agent.description = "Pair Mode's cheap read-only codebase scout."
         agent.permissions = [...agent.permissions, ...["shell", "edit", "execute", "subagent", "external_directory"].map((action) => ({
           action, resource: "*", effect: "deny",
         }))]
@@ -64,13 +74,18 @@ export default Plugin.define({
       const root = ledger[event.sessionID]
       const task = workerFor(ledger, event.sessionID)
       if (task || managed(event.agent)) {
-        if (!task || !active(task) || event.agent !== (task.reviewOf ? reviewerAgent : workerAgent) || !sameRoute(event.model, task.route)) {
+        const expectedAgent = task?.reviewOf ? reviewerAgent : task?.scout ? scoutAgent : workerAgent
+        if (!task || !active(task) || event.agent !== expectedAgent || !sameRoute(event.model, task.route)) {
           throw new PairError("Pair worker is inactive or its agent/model does not match the assigned route.")
         }
+        const allowed = task.reviewOf ? reviewerTools : task.scout ? scoutTools : workerTools
         for (const name of Object.keys(event.tools)) {
-          if (!(task.reviewOf ? reviewerTools : workerTools).has(name)) delete event.tools[name]
+          if (!allowed.has(name)) delete event.tools[name]
         }
-        event.system.push({ type: "text", text: task.reviewOf ? reviewerPrompt : workerPrompt(task.note) })
+        event.system.push({
+          type: "text",
+          text: task.reviewOf ? reviewerPrompt : task.scout ? scoutPrompt : workerPrompt(task.note),
+        })
         return
       }
       delete event.tools.pair_block
@@ -130,6 +145,21 @@ export default Plugin.define({
           if (reviewCalls.size >= 64) reviewCalls.delete(reviewCalls.keys().next().value)
           reviewCalls.set(budgetKey, count + 1)
         }
+        return
+      }
+      if (task?.scout || event.agent === scoutAgent) {
+        if (!task?.scout || !active(task) || event.agent !== scoutAgent || !scoutTools.has(event.tool)) {
+          deny("Scouts can only read, glob, and grep project files.")
+        }
+        if (isThirdPartyPath(task.directory, event.input)) {
+          deny("Third-party directories (.venv, node_modules, site-packages) are outside scout scope.")
+        }
+        const count = scoutCalls.get(task.id) ?? 0
+        if (count >= scoutLimits.maxCalls) {
+          deny(`Scout inspection budget (${scoutLimits.maxCalls} calls) reached. Return your concise brief now.`)
+        }
+        if (scoutCalls.size >= 64) scoutCalls.delete(scoutCalls.keys().next().value)
+        scoutCalls.set(task.id, count + 1)
         return
       }
       if (task || event.agent === workerAgent) {
@@ -215,7 +245,7 @@ export default Plugin.define({
         }
         return
       }
-      if (event.agent === reviewerAgent) {
+      if (event.agent === reviewerAgent || event.agent === scoutAgent) {
         if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result)
         return
       }
@@ -269,6 +299,22 @@ export default Plugin.define({
       registerTool(editor, "pair_block", "Stop automatic fixes when a scope, decision or environment issue needs the Lead.", object({
         reason: { type: "string", enum: ["scope", "decision", "environment"] },
       }), (input, tool) => pair.block(tool, input.reason))
+      const batchTask = object({
+        task_key, files, inputs: files, objective: string, constraints: string, acceptance: string, checks, review, effort,
+        after: { type: "array", items: task_key, maxItems: 12 },
+        request_id, continue_from: string,
+      }, ["task_key", "files", "objective", "constraints", "acceptance"])
+      registerTool(editor, "pair_scout", "Run a cheap read-only DeepSeek scout to inspect files and return a compact technical brief (paths, line ranges, symbols, invariants) without burning Lead turns or context.", object({
+        question: { type: "string", maxLength: 2000 },
+        paths: { type: "array", items: string, maxItems: 16 },
+        effort,
+      }, ["question"]), (input, tool) => pair.scout(input, tool))
+      registerTool(editor, "pair_batch", "Execute a dependency DAG of 1–12 scoped tasks in one Lead turn. Runs independent tasks in parallel, chains dependent tasks on warm workers, runs checks & bounded repairs, auto-accepts passing tasks (default true), and returns a compact milestone summary.", object({
+        batch_id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,32}$" },
+        auto_accept: { type: "boolean" },
+        stop_on_failure: { type: "boolean" },
+        tasks: { type: "array", items: batchTask, minItems: 1, maxItems: 12 },
+      }, ["tasks"]), (input, tool) => pair.batch(input, tool))
       registerTool(editor, "pair_run", "Implement, check, review and repair one contract. Default review is Lead review (lowest cost); set review=independent only for high-risk or large unfamiliar changes. Pass continue_from (prior task_id) to reuse a warm worker on sequential tasks touching the same files.", object({
         request_id, task_key, files, inputs: files, objective: string, constraints: string, acceptance: string, checks, review, effort, continue_from: string,
       }, ["request_id", "task_key", "files", "objective", "constraints", "acceptance"]), (input, tool) => pair.run(input, tool))
@@ -289,8 +335,14 @@ export default Plugin.define({
         object({ task_id: string, request_id, detail: { type: "boolean" } }, []), (input, tool) => pair.result(tool.sessionID, input, tool))
       registerTool(editor, "pair_verify", "Refresh stale checks, or pass review='independent' to escalate a completed Lead-reviewed task to an independent DeepSeek reviewer on demand.",
         object({ task_id: string, brief: string, review: { type: "string", enum: ["independent"] } }, ["task_id"]), (input, tool) => pair.finish(input, tool, true))
-      registerTool(editor, "pair_accept", "Record Lead acceptance of a reviewed revision. Set verify=true to re-run configured checks and accept in one step after a direct Lead tweak.",
-        object({ task_id: string, revision: string, evidence: string, verify: { type: "boolean" } }, ["task_id", "evidence"]), (input, tool) => pair.accept(tool.sessionID, tool.agent, input, false, tool))
+      const acceptItem = object({
+        task_id: string, revision: string, evidence: string, verify: { type: "boolean" },
+      }, ["task_id"])
+      registerTool(editor, "pair_accept", "Record Lead acceptance for one task (task_id + evidence) or multiple tasks at once (tasks array). Set verify=true to re-run configured checks and accept in one step after a direct Lead tweak.",
+        object({
+          task_id: string, revision: string, evidence: string, verify: { type: "boolean" },
+          tasks: { type: "array", items: acceptItem, minItems: 1, maxItems: 16 },
+        }, []), (input, tool) => pair.accept(tool.sessionID, tool.agent, input, false, tool))
       registerTool(editor, "pair_smart_fix", "Authorize one exact Lead edit in a worker's exhausted scope.", object({
         task_id: string, file: string, before: string, after: string, reason: string,
       }), async (input, tool) => {

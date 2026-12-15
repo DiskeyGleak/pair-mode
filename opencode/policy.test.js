@@ -125,4 +125,13 @@ test("symbolMap extracts signatures with line numbers for large source files", a
   assert.match(map, /L304: helper\(name: str\)/)
   assert.doesNotMatch(map, /tiny\.py/)
   assert.match(extractOutline("app.js", "export async function run(x) {}\nclass Store {}\n"), /L1: run\(x\)/)
+  const manyHelpers = [
+    ...Array.from({ length: 40 }, (_, i) => `def _priv_${i}():\n    return ${i}`),
+    "class PublicEngine:",
+    "    def run(self):",
+    "        return True",
+  ].join("\n")
+  const prioritized = extractOutline("big.py", manyHelpers)
+  assert.match(prioritized, /PublicEngine/)
+  assert.match(prioritized, /run\(self\)/)
 })

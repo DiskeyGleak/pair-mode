@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto"
-import { relative } from "node:path"
+import { isAbsolute, relative, resolve, sep } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import {
-  active, brief, compactThresholdChars, fileScope, modelRef, PairError, resolveWorkerRoute, reviewerAgent,
-  reviewVerdictMax, sameRoute, settings, warmReuseMaxChars, workerAgent,
+  active, brief, compactThresholdChars, fileScope, leadContextWarnChars, modelRef, PairError, resolveWorkerRoute,
+  reviewerAgent, reviewVerdictMax, sameRoute, scoutAgent, settings, warmReuseMaxChars, workerAgent,
 } from "./policy.js"
 import { checkVector, commands, contract, digest, revisions, runCheck } from "./contract.js"
 import { capture, captureReview, changes, forget, originalBrief, requiresReview, reviewDelta } from "./changes.js"
@@ -67,9 +67,10 @@ function summary(task, tasks, config) {
     ...(request ? { request } : {}),
     ...(task.blocker ? { blocker: task.blocker } : {}),
     ...(task.reviewOf ? { reviewing: task.reviewOf } : {}),
+    ...(task.scout ? { scout: true } : {}),
     ...(task.needsReview ? { peer: task.peer?.state ?? "pending" } : {}),
     ...(task.continuedFrom ? { continuedFrom: task.continuedFrom } : {}),
-    ...(!task.reviewOf && status !== "accepted" && tasks && config ? budget(task, tasks, config) : {}),
+    ...(!task.reviewOf && !task.scout && status !== "accepted" && tasks && config ? budget(task, tasks, config) : {}),
   }
 }
 
@@ -194,9 +195,10 @@ export function coordinator(ctx) {
     const pinned = root?.enabled ? root.pinned : undefined
     const tasks = root?.tasks ?? []
     const current = tasks.filter(reserved)
-    const jobs = tasks.filter((task) => !task.reviewOf)
+    const jobs = tasks.filter((task) => !task.reviewOf && !task.scout)
     const reviewTasks = tasks.filter((task) => task.reviewOf)
-    const completed = tasks.filter((task) => !reserved(task) && (!task.reviewOf || joining?.has(task.id)))
+    const scoutTasks = tasks.filter((task) => task.scout)
+    const completed = tasks.filter((task) => !reserved(task) && ((!task.reviewOf && !task.scout) || joining?.has(task.id)))
     const history = joining?.size ? completed.filter((task) => joining.has(task.id)) : completed.slice(-10).reverse()
     return {
       enabled: !!root?.enabled,
@@ -219,6 +221,7 @@ export function coordinator(ctx) {
         firstPass: jobs.filter((task) => task.status === "accepted" && task.attempts === 1).length,
         fixes: jobs.reduce((n, task) => n + task.fixes, 0),
         reviews: reviewTasks.reduce((n, task) => n + (task.attempts ?? 1), 0),
+        scouts: scoutTasks.length,
         changesRequested: reviewTasks.reduce((n, task) => n + (task.changesCount ?? (task.verdict?.state === "changes" ? 1 : 0)), 0),
       },
       usage: { root: usage(native), workers: workerUsage(tasks) },
@@ -246,8 +249,8 @@ export function coordinator(ctx) {
       if (native && !ended && task.status === "queued") return
       const status = ended && native.outcome === "succeeded" ? "review" : ended && native.outcome === "failed" ? "failed" : "interrupted"
       const patch = { status, ...(native ? usage(native) : {}) }
-      if (status === "review" && task.reviewOf) {
-        patch.status = "reviewed"
+      if (status === "review" && (task.reviewOf || task.scout)) {
+        patch.status = task.scout ? "scouted" : "reviewed"
       } else if (status === "review") {
         try {
           const rev = await revisions(task)
@@ -365,7 +368,7 @@ export function coordinator(ctx) {
     const plan = fix ? null : contract(input, root.location.directory, catalog, project?.checkFor, defaultReview)
     const spec = fix ? brief(input.spec, "Failing check and fix brief") : plan.spec
     const original = fix && selected.tasks.find((item) => item.id === input.task_id)
-    if (fix && (!original || original.reviewOf)) throw new PairError("Select an implementation worker from this session.")
+    if (fix && (!original || original.reviewOf || original.scout)) throw new PairError("Select an implementation worker from this session.")
     if (fix && input.review !== undefined && !["lead", "auto", "independent"].includes(input.review)) {
       throw new PairError("Invalid review policy.")
     }
@@ -388,7 +391,7 @@ export function coordinator(ctx) {
     await ctx.permission.assert({ sessionID: parentID, agent: tool.agent, source, action: "subagent", resources: [workerAgent], save: [workerAgent] })
     if (!fix) await allowRead(tool, plan.fields.paths)
     const warmCandidate = !fix && input.continue_from
-      ? selected.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && item.created && !item.superseded)
+      ? selected.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && !item.scout && item.created && !item.superseded)
       : null
     const [inventory, native, child, warmSession, warmChars] = await Promise.all([
       models(),
@@ -531,9 +534,9 @@ export function coordinator(ctx) {
       if (baseline) await capture(task, baseline)
       if (!task.created) {
         const child = data(await ctx.session.create({
-          id: sid, parentID, agent: task.reviewOf ? reviewerAgent : workerAgent,
+          id: sid, parentID, agent: task.reviewOf ? reviewerAgent : task.scout ? scoutAgent : workerAgent,
           model: task.route, title: `Pair: ${task.key}`,
-          metadata: { pairModeWorker: true, ...(task.reviewOf && { pairReviewOf: task.reviewOf }) },
+          metadata: { pairModeWorker: true, ...(task.reviewOf && { pairReviewOf: task.reviewOf }), ...(task.scout && { pairScout: true }) },
         }))
         if (child.id !== sid || child.parentID !== parentID || !sameDirectory(child.location.directory, task.directory)) {
           throw new PairError("OpenCode did not create the expected worker session.")
@@ -1018,8 +1021,8 @@ export function coordinator(ctx) {
     const root = (await state())[tool.sessionID]
     if (!root?.enabled) return wait(tool.sessionID, tool.signal, input.task_id)
     const jobs = input.task_id ? [find(root, input)] : root.tasks.filter((task) =>
-      !task.reviewOf && (active(task) || (task.startedAt && !task.delivered && task.status !== "accepted")))
-    if (jobs.some((task) => task.reviewOf)) throw new PairError("Join the implementation task, not its reviewer.")
+      !task.reviewOf && !task.scout && (active(task) || (task.startedAt && !task.delivered && task.status !== "accepted")))
+    if (jobs.some((task) => task.reviewOf || task.scout)) throw new PairError("Join the implementation task, not a reviewer or scout.")
     let targets = jobs
     if (input.any === true && !input.task_id && jobs.length > 1) {
       targets = await waitAny(tool.sessionID, tool.signal, jobs.map((job) => job.id))
@@ -1030,10 +1033,373 @@ export function coordinator(ctx) {
     return { pending, ready, slots, tasks }
   }
 
+  async function leadContextHint(rootID) {
+    const root = (await state())[rootID]
+    if (!root || root.tasks.some(reserved)) return undefined
+    const chars = await contextChars(rootID)
+    if (chars < leadContextWarnChars) return undefined
+    const approxK = Math.round(chars / 4000)
+    return `Lead context is ~${approxK}K tokens with all tasks settled. Consider /compact or a fresh session before the next milestone to preserve quota.`
+  }
+
+  function validateScoutPaths(directory, paths = []) {
+    if (!Array.isArray(paths) || paths.length > 16) throw new PairError("Supply at most 16 relative scout paths.")
+    const rootDir = resolve(directory)
+    return paths.map((entry) => {
+      if (typeof entry !== "string" || !entry.trim() || entry.length > 520 || /[\x00-\x1f*?<>|]/.test(entry)) {
+        throw new PairError("Scout paths must be relative workspace paths.")
+      }
+      if (isAbsolute(entry) || (process.platform === "win32" && /^[a-z]:/i.test(entry))) {
+        throw new PairError("Scout paths must be relative to the session location.")
+      }
+      const target = resolve(rootDir, entry)
+      const rel = relative(rootDir, target)
+      if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
+        throw new PairError("Scout path is outside the session location.")
+      }
+      return entry.trim()
+    })
+  }
+
+  async function scout(input, tool) {
+    const id = tool.sessionID
+    const question = brief(input.question, "Scout question")
+    if (question.length > 2000) throw new PairError("Scout question must be at most 2000 characters.")
+    if (input.effort !== undefined && !["auto", "low", "medium", "high"].includes(input.effort)) {
+      throw new PairError("Invalid effort level. Use auto, low, medium, or high.")
+    }
+    const [native, before] = await Promise.all([rootSession(id), state()])
+    assertLead(before[id], native, tool.agent)
+    const focusPaths = validateScoutPaths(native.location.directory, input.paths ?? [])
+    await ctx.permission.assert({
+      sessionID: id, agent: tool.agent, action: "subagent", resources: [scoutAgent], save: [scoutAgent],
+      source: { type: "tool", messageID: tool.messageID, id: tool.id },
+    })
+    const inventory = await models()
+    const task = await serial(async () => {
+      const [ledger, config] = await Promise.all([state(), prefs()])
+      const root = ledger[id]
+      assertLead(root, native, tool.agent)
+      if (root.tasks.filter(active).length >= config.maxParallel) {
+        throw new PairError("No free slot for scout. Join a running worker first.")
+      }
+      const route = input.effort && input.effort !== "auto"
+        ? resolveWorkerRoute({ ...config, worker: config.reviewer || config.worker }, inventory, { effort: input.effort })
+        : config.reviewer
+          ? modelRef(config.reviewer, inventory, "Scout")
+          : resolveWorkerRoute(config, inventory, { fix: false })
+      const entry = {
+        id: `ses_pair${randomUUID().replaceAll("-", "")}`,
+        messageID: `msg_pair${randomUUID().replaceAll("-", "")}`,
+        key: "scout",
+        scout: true,
+        route,
+        directory: native.location.directory,
+        files: [], paths: [], readPaths: [],
+        attempts: 1, fixes: 0, status: "starting", created: false,
+      }
+      root.tasks.push(entry)
+      launches.set(entry.id, true)
+      try { await ctx.storage.set(ledgerKey, ledger) }
+      catch (error) { launches.delete(entry.id); throw error }
+      return entry
+    })
+    const outline = focusPaths.length ? await symbolMap(native.location.directory, focusPaths) : ""
+    const promptText = [
+      "Read-only codebase scout request.",
+      "",
+      `Question: ${question}`,
+      ...(focusPaths.length ? [`Focus paths: ${JSON.stringify(focusPaths)}`] : []),
+      ...(project?.context ? ["", `Project conventions:\n${String(project.context).slice(0, 1200)}`] : []),
+      ...(outline ? ["", "Symbol map (use read with offset/limit):", outline] : []),
+    ].join("\n")
+    await dispatch(task, tool, promptText)
+    await wait(id, tool.signal, task.id)
+    const settled = taskById(await state(), task.id)
+    let briefText = ""
+    if (ctx.session.context) {
+      try {
+        const messages = data(await ctx.session.context({ sessionID: sessionOf(task) }))
+        const last = Array.isArray(messages) ? messages.findLast((m) => m.type === "assistant") : null
+        if (last?.content) {
+          briefText = last.content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim()
+        }
+      } catch { /* fallback below */ }
+    }
+    return {
+      id: task.id,
+      status: settled?.status ?? "scouted",
+      worker: routeName(task.route),
+      summary: briefText ? briefText.slice(0, 3000) : "(Scout returned no text summary.)",
+      usage: settled ? usage(settled) : null,
+    }
+  }
+
+  async function batch(input, tool) {
+    const rootID = tool.sessionID
+    if (!Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > 12) {
+      throw new PairError("pair_batch requires between 1 and 12 tasks.")
+    }
+    const batchID = input.batch_id ?? null
+    if (batchID !== null && (typeof batchID !== "string" || !/^[A-Za-z0-9_-]{1,32}$/.test(batchID))) {
+      throw new PairError("Use a batch_id of 1–32 letters, digits, underscores or hyphens.")
+    }
+    const autoAccept = input.auto_accept !== false
+    const stopOnFailure = input.stop_on_failure === true
+    const [native, before, currentPrefs] = await Promise.all([rootSession(rootID), state(), prefs()])
+    assertLead(before[rootID], native, tool.agent)
+    const defaultReview = before[rootID].pinned?.defaultReview ?? currentPrefs.defaultReview ?? "lead"
+
+    // Validate all task contracts, unique keys, and DAG acyclicity before launching anything.
+    const nodes = new Map()
+    for (const item of input.tasks) {
+      const request_id = batchID ? `${batchID}-${item.task_key}`.slice(0, 64) : item.request_id
+      const normalized = { ...item, ...(request_id ? { request_id } : {}) }
+      const planned = contract(normalized, native.location.directory, catalog, project?.checkFor, defaultReview)
+      if (nodes.has(planned.fields.key)) throw new PairError(`Duplicate task_key in batch: ${planned.fields.key}.`)
+      const after = item.after ?? []
+      if (!Array.isArray(after)) throw new PairError(`after must be an array of task keys for ${planned.fields.key}.`)
+      nodes.set(planned.fields.key, {
+        key: planned.fields.key,
+        input: normalized,
+        fields: planned.fields,
+        after: [...new Set(after)],
+      })
+    }
+    for (const node of nodes.values()) {
+      for (const dep of node.after) {
+        if (dep === node.key || !nodes.has(dep)) {
+          throw new PairError(`Task ${node.key} references unknown dependency "${dep}" in this batch.`)
+        }
+      }
+    }
+    // Cycle detection (Kahn topological sort)
+    const indegree = new Map([...nodes.values()].map((n) => [n.key, n.after.length]))
+    const dependents = new Map([...nodes.keys()].map((k) => [k, []]))
+    for (const node of nodes.values()) {
+      for (const dep of node.after) dependents.get(dep).push(node.key)
+    }
+    const queue = [...indegree.entries()].filter(([, d]) => d === 0).map(([k]) => k)
+    let visited = 0
+    while (queue.length) {
+      const k = queue.shift()
+      visited++
+      for (const next of dependents.get(k)) {
+        const d = indegree.get(next) - 1
+        indegree.set(next, d)
+        if (d === 0) queue.push(next)
+      }
+    }
+    if (visited !== nodes.size) throw new PairError("Batch task dependencies contain a cycle.")
+
+    const statusByKey = new Map([...nodes.keys()].map((k) => [k, "pending"]))
+    const taskIdByKey = new Map()
+    const resultsByKey = new Map()
+    const skipReasonByKey = new Map()
+    const inFlight = new Map()
+    const runningFields = new Map()
+    let anyFailed = false
+
+    const overlapsRunning = (fields) => {
+      for (const other of runningFields.values()) {
+        if (conflicts(other, fields)) return true
+      }
+      return false
+    }
+
+    const markSkipped = (key, reason) => {
+      if (statusByKey.get(key) !== "pending") return
+      statusByKey.set(key, "skipped")
+      skipReasonByKey.set(key, reason)
+    }
+
+    const executeNode = async (node, taskID, replay) => {
+      let receipt
+      if (replay) {
+        await wait(rootID, tool.signal, taskID)
+        receipt = await result(rootID, { task_id: taskID }, tool)
+      } else {
+        receipt = await finish({ task_id: taskID }, tool)
+      }
+      let ok = receipt.status === "accepted"
+      let autoAccepted = false
+      if (!ok && receipt.status === "review" && !receipt.blocker && receipt.verification !== "stale") {
+        const checksOk = !receipt.checks.length || receipt.verification === "verified"
+        const peerOk = !receipt.peer || receipt.peer === "pass"
+        if (checksOk && peerOk) {
+          if (autoAccept) {
+            const checkSummary = receipt.checks.length ? `passed ${receipt.checks.join(", ")}` : "unverified: no configured checks"
+            const peerSummary = receipt.peer === "pass" ? "; independent review passed" : ""
+            const deltaSummary = receipt.changes?.files?.length
+              ? receipt.changes.files.map((f) => f.unavailable ? f.file : `${f.file}(+${f.added}/-${f.removed})`).join(", ")
+              : receipt.files.join(", ")
+            await accept(rootID, tool.agent, {
+              task_id: receipt.id,
+              revision: receipt.revision,
+              evidence: `Batch auto-accept: ${deltaSummary}; ${checkSummary}${peerSummary}.`,
+            }, true)
+            receipt.status = "accepted"
+            receipt.automatic = true
+            autoAccepted = true
+          }
+          ok = true
+        }
+      }
+      return { key: node.key, receipt, ok, autoAccepted }
+    }
+
+    while (true) {
+      tool.signal.throwIfAborted()
+      // Cascade skips for failed dependencies (or stop_on_failure).
+      let cascaded = true
+      while (cascaded) {
+        cascaded = false
+        for (const node of nodes.values()) {
+          if (statusByKey.get(node.key) !== "pending") continue
+          const badDep = node.after.find((dep) => ["failed", "skipped"].includes(statusByKey.get(dep)))
+          if (badDep) {
+            markSkipped(node.key, `Dependency "${badDep}" did not succeed.`)
+            cascaded = true
+          } else if (stopOnFailure && anyFailed) {
+            markSkipped(node.key, "Stopped after earlier batch failure.")
+            cascaded = true
+          }
+        }
+      }
+
+      const [latestLedger, config] = await Promise.all([state(), prefs()])
+      let freeSlots = Math.max(0, config.maxParallel - (latestLedger[rootID]?.tasks.filter(active).length ?? 0))
+      for (const node of nodes.values()) {
+        if (freeSlots <= 0) break
+        if (statusByKey.get(node.key) !== "pending") continue
+        if (!node.after.every((dep) => statusByKey.get(dep) === "done")) continue
+        if (overlapsRunning(node.fields)) continue
+        // Check external active file claims so we don't collide with tasks outside the batch
+        const extConflict = allTasks(latestLedger).some((item) => reserved(item) && conflicts(item, node.fields))
+        if (extConflict) continue
+
+        // Warm-chain from the most recent completed dependency touching overlapping files
+        const warmDep = [...node.after].reverse().find((dep) => {
+          const depNode = nodes.get(dep)
+          return taskIdByKey.has(dep) && depNode && conflicts(depNode.fields, node.fields)
+        })
+        const launchInput = {
+          ...node.input,
+          ...(warmDep && !node.input.continue_from ? { continue_from: taskIdByKey.get(warmDep) } : {}),
+        }
+        try {
+          const launched = await launch(launchInput, tool, false)
+          statusByKey.set(node.key, "running")
+          taskIdByKey.set(node.key, launched.id)
+          runningFields.set(node.key, node.fields)
+          freeSlots--
+          const promise = executeNode(node, launched.id, launched.replay)
+            .catch((error) => {
+              if (tool.signal.aborted) throw error
+              return { key: node.key, error: error.message, ok: false, autoAccepted: false }
+            })
+          inFlight.set(node.key, promise)
+        } catch (error) {
+          if (tool.signal.aborted) throw error
+          statusByKey.set(node.key, "failed")
+          anyFailed = true
+          resultsByKey.set(node.key, { key: node.key, status: "failed", error: error.message })
+        }
+      }
+
+      if (!inFlight.size) {
+        for (const node of nodes.values()) {
+          if (statusByKey.get(node.key) === "pending") {
+            markSkipped(node.key, "Blocked by active external file claims or slot limit.")
+          }
+        }
+        break
+      }
+
+      const settled = await Promise.race([...inFlight.values()])
+      inFlight.delete(settled.key)
+      runningFields.delete(settled.key)
+      if (settled.ok) {
+        statusByKey.set(settled.key, "done")
+        resultsByKey.set(settled.key, settled)
+      } else {
+        statusByKey.set(settled.key, "failed")
+        anyFailed = true
+        resultsByKey.set(settled.key, settled)
+      }
+    }
+
+    // Build compact milestone summary: tiny rows for auto-accepted tasks, full diagnostics only for exceptions.
+    const accepted = []
+    const needsAttention = []
+    const skipped = []
+    let totalAdded = 0, totalRemoved = 0
+    const changedFiles = new Set()
+    const batchTaskIds = new Set(taskIdByKey.values())
+
+    for (const node of nodes.values()) {
+      const st = statusByKey.get(node.key)
+      if (st === "skipped") {
+        skipped.push({ key: node.key, status: "skipped", reason: skipReasonByKey.get(node.key) })
+        continue
+      }
+      const res = resultsByKey.get(node.key)
+      if (!res?.receipt) {
+        needsAttention.push({ key: node.key, status: "failed", error: res?.error ?? "Unknown launch error." })
+        continue
+      }
+      const r = res.receipt
+      for (const f of r.changes?.files ?? []) {
+        changedFiles.add(f.file)
+        if (!f.unavailable) { totalAdded += f.added ?? 0; totalRemoved += f.removed ?? 0 }
+      }
+      if (r.status === "accepted") {
+        accepted.push({
+          id: r.id, key: r.key, status: "accepted", attempts: r.attempts, fixes: r.fixes,
+          verification: r.verification,
+          ...(r.peer ? { peer: r.peer } : {}),
+          ...(r.continuedFrom ? { continuedFrom: r.continuedFrom } : {}),
+          files: r.changes?.files ?? r.files,
+        })
+      } else {
+        needsAttention.push({
+          id: r.id, key: r.key, status: r.status, attempts: r.attempts, fixes: r.fixes,
+          fixesLeft: r.fixesLeft, verification: r.verification, revision: r.revision,
+          ...(r.blocker ? { blocker: r.blocker } : {}),
+          ...(r.peer ? { peer: r.peer, reviewer: r.reviewer } : {}),
+          ...(r.failureOutput ? { failureOutput: r.failureOutput } : {}),
+          ...(r.workerReport ? { workerReport: r.workerReport } : {}),
+          ...(r.changes ? { changes: r.changes } : {}),
+          ...(r.next ? { next: r.next } : {}),
+        })
+      }
+    }
+
+    const finalLedger = (await state())[rootID]
+    const batchWorkers = (finalLedger?.tasks ?? []).filter((t) => batchTaskIds.has(t.id) || batchTaskIds.has(t.reviewOf))
+    const contextHint = await leadContextHint(rootID)
+    return {
+      totals: {
+        total: nodes.size,
+        accepted: accepted.length,
+        needsAttention: needsAttention.length,
+        skipped: skipped.length,
+        filesChanged: changedFiles.size,
+        added: totalAdded,
+        removed: totalRemoved,
+        usage: workerUsage(batchWorkers),
+      },
+      accepted,
+      ...(needsAttention.length ? { needsAttention } : {}),
+      ...(skipped.length ? { skipped } : {}),
+      ...(contextHint ? { contextHint } : {}),
+    }
+  }
+
   async function compact(id) {
     const { enabled, lead, worker, reviewer, mode, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged } = await status(id)
     const tasks = (await state())[id]?.tasks ?? []
-    const outstanding = tasks.filter((task) => !task.reviewOf && task.status !== "accepted")
+    const outstanding = tasks.filter((task) => !task.reviewOf && !task.scout && task.status !== "accepted")
     return { enabled, lead, worker, reviewer, mode, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged,
       failed: outstanding.filter((task) => ["failed", "interrupted"].includes(task.status)).length,
       tasks: [...outstanding.filter(reserved), ...outstanding.filter((task) => !reserved(task)).slice(-10)]
@@ -1041,7 +1407,7 @@ export function coordinator(ctx) {
     }
   }
 
-  async function accept(id, agent, input, automatic = false, tool = null) {
+  async function acceptOne(id, agent, input, automatic = false, tool = null) {
     const evidence = brief(input.evidence, "Actual review and verification results")
     if (evidence.length < 12) throw new PairError("Describe the inspected change and actual check results.")
     if (input.verify === true) {
@@ -1077,6 +1443,22 @@ export function coordinator(ctx) {
     })
   }
 
+  async function accept(id, agent, input, automatic = false, tool = null) {
+    if (Array.isArray(input.tasks)) {
+      if (!input.tasks.length || input.tasks.length > 16) throw new PairError("Batch pair_accept takes between 1 and 16 tasks.")
+      const accepted = []
+      for (const item of input.tasks) {
+        const merged = { ...item, evidence: item.evidence ?? input.evidence, verify: item.verify ?? input.verify }
+        accepted.push(await acceptOne(id, agent, merged, automatic, tool))
+      }
+      const contextHint = automatic ? undefined : await leadContextHint(id)
+      return { accepted, ...(contextHint ? { contextHint } : {}) }
+    }
+    const resultSummary = await acceptOne(id, agent, input, automatic, tool)
+    const contextHint = automatic ? undefined : await leadContextHint(id)
+    return contextHint ? { ...resultSummary, contextHint } : resultSummary
+  }
+
   async function fallbackApplied(id, taskID, attempts) {
     await serial(async () => {
       const ledger = await state()
@@ -1095,6 +1477,6 @@ export function coordinator(ctx) {
 
   return {
     state, prefs, preferences, save, status, setEnabled, launch, wait, accept, fallbackApplied, rootSession,
-    assertLead, run, quick, join, compact, result, verify, finish, verdict, cancelled, block, checkNames: [...catalog.keys()],
+    assertLead, run, quick, join, compact, result, verify, finish, verdict, cancelled, block, scout, batch, checkNames: [...catalog.keys()],
   }
 }

@@ -43,7 +43,7 @@ export function extractOutline(file, text) {
   if (!lang) return null
   const matchers = patterns[lang]
   const lines = text.split(/\r?\n/)
-  const hits = []
+  const all = []
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     for (const regex of matchers) {
@@ -53,13 +53,20 @@ export function extractOutline(file, text) {
       if (indent > 4) break
       const prefix = indent > 0 ? "  " : ""
       const sig = match[2].trim().replace(/\s+/g, " ").slice(0, 90)
-      hits.push(`${prefix}L${i + 1}: ${sig}`)
+      const isPrivate = /^_/.test(sig) && !/^\s*class\s+/.test(line)
+      all.push({ line: i + 1, text: `${prefix}L${i + 1}: ${sig}`, priority: !isPrivate })
       break
     }
-    if (hits.length >= MAX_SYMBOLS_PER_FILE) break
   }
-  if (!hits.length) return null
-  return `${file} (${lines.length} lines):\n${hits.join("\n")}`
+  if (!all.length) return null
+  let selected = all
+  if (all.length > MAX_SYMBOLS_PER_FILE) {
+    const primary = all.filter((item) => item.priority)
+    const secondary = all.filter((item) => !item.priority)
+    selected = [...primary.slice(0, MAX_SYMBOLS_PER_FILE), ...secondary.slice(0, Math.max(0, MAX_SYMBOLS_PER_FILE - primary.length))]
+      .sort((a, b) => a.line - b.line)
+  }
+  return `${file} (${lines.length} lines):\n${selected.map((item) => item.text).join("\n")}`
 }
 
 export async function symbolMap(directory, files) {
