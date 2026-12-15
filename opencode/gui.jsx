@@ -10,8 +10,9 @@ const words = {
     limits: "Delegation limits", maxParallel: "Parallel workers", maxAttempts: "Attempts per task key",
     maxFixes: "Fix rounds per worker", save: "Save", reload: "Reload", saved: "Pair settings saved",
     loading: "Loading Pair settings…", empty: "No delegated tasks", unset: "Not configured", error: "Pair Mode",
-    hint: "Mode, routes and instructions are pinned when Pair is enabled. Limits apply on the next delegation.",
-    changed: "Saved settings differ. Turn Pair off and back on to apply them.",
+    hint: "Worker model and variant save immediately for the next launch. Running workers keep their settings. Save other edits below.",
+    changed: "Turn Pair off and back on for Lead, mode or instruction changes.",
+    nextWorker: "Next worker", workerSaved: "Saved for next launch", remaining: "repairs left",
     mode: "Delegation", auto: "Auto", economy: "Economy", strict: "Strict",
     blocked: "Blocked", decision: "Decision needed", scope: "Scope change needed", environment: "Environment issue",
     busy: "The root session is busy.", starting: "Starting", running: "Working", review: "Worker done · awaiting review",
@@ -28,8 +29,9 @@ const words = {
     limits: "Лимиты делегирования", maxParallel: "Параллельных исполнителей", maxAttempts: "Попыток на ключ задачи",
     maxFixes: "Раундов исправлений на исполнителя", save: "Сохранить", reload: "Обновить", saved: "Настройки пары сохранены",
     loading: "Загрузка настроек пары…", empty: "Нет делегированных задач", unset: "Не настроено", error: "Парный режим",
-    hint: "Режим, маршруты и инструкции фиксируются при включении пары. Лимиты действуют со следующего делегирования.",
-    changed: "Настройки изменились. Выключите и заново включите пару.",
+    hint: "Модель и вариант исполнителя сохраняются сразу для следующего запуска. Запущенные задачи продолжают работу. Остальные изменения сохраните кнопкой внизу.",
+    changed: "Для смены ведущего, режима или инструкций выключите и снова включите пару.",
+    nextWorker: "Следующий исполнитель", workerSaved: "Сохранено для следующего запуска", remaining: "осталось исправлений",
     mode: "Делегирование", auto: "Авто", economy: "Экономный", strict: "Строгий",
     blocked: "Приостановлено", decision: "Нужно решение", scope: "Нужно изменить границы", environment: "Ошибка окружения",
     busy: "Основная сессия занята.", starting: "Запуск", running: "В работе", review: "Исполнитель завершил · ждёт проверки",
@@ -81,7 +83,7 @@ function Role({ ctx, role, draft, change, catalog, saving }) {
   )
 }
 
-function Settings({ ctx, session: target }) {
+function Settings({ ctx, session: target, onSaved }) {
   const { ui, t } = ctx
   // Keep the settings editor bound to the workspace from which it was opened.
   const session = target ?? ctx.sessions.current()
@@ -92,7 +94,13 @@ function Settings({ ctx, session: target }) {
   const [loading, setLoading] = createSignal(false)
   const [error, setError] = createSignal("")
   const fields = () => draft() ?? configuration()
-  const update = (key, value) => setDraft({ ...fields(), [key]: value })
+  const update = (key, value) => {
+    if (key === "worker") {
+      if (value !== configuration().worker) void save(value)
+      return
+    }
+    setDraft({ ...fields(), [key]: value })
+  }
 
   async function load() {
     setLoading(true)
@@ -105,15 +113,18 @@ function Settings({ ctx, session: target }) {
   }
   onMount(() => void load())
 
-  async function save() {
-    const { models, ...value } = fields()
+  async function save(worker) {
+    if (saving() || loading()) return
+    const { models, ...value } = worker ? configuration() : fields()
+    if (worker) value.worker = worker
     setSaving(true)
     setError("")
     try {
       const saved = await rpcFor(ctx, session).save(value, options)
       setConfiguration({ ...saved, models })
-      setDraft(null)
-      ctx.toast.show({ title: t("saved"), variant: "success" })
+      setDraft((prior) => worker && prior ? { ...prior, worker: saved.worker, revision: saved.revision } : null)
+      onSaved()
+      ctx.toast.show({ title: worker ? `${t("workerSaved")}: ${saved.worker}` : t("saved"), variant: "success" })
     } catch (issue) {
       setError(failure(issue))
     } finally { setSaving(false) }
@@ -223,7 +234,7 @@ export default Plugin.define({
       render: () => {
         const session = settingsSession
         settingsSession = undefined
-        return <Settings ctx={ctx} session={session} />
+        return <Settings ctx={ctx} session={session} onSaved={() => void update(true)} />
       },
     })
     ctx.add(Command, () => ({
@@ -247,7 +258,7 @@ export default Plugin.define({
             { id: "refresh", label: ctx.t("reload"), run: () => void update(true) },
             { id: "mode", label: ctx.t("mode"), detail: ctx.t(view.mode ?? "auto") },
             { id: "lead", label: ctx.t("lead"), detail: view.lead || ctx.t("unset") },
-            { id: "worker", label: ctx.t("worker"), detail: view.worker || ctx.t("unset") },
+            { id: "worker", label: ctx.t("nextWorker"), detail: view.worker || ctx.t("unset") },
             ...(view.stats ? [
               { id: "slots", label: ctx.t("slots"), detail: String(view.slots) },
               { id: "firstPass", label: ctx.t("firstPass"), detail: `${view.stats.firstPass} / ${view.stats.accepted}` },
@@ -262,6 +273,7 @@ export default Plugin.define({
             ...view.tasks.map((task) => ({
               id: task.id, label: `${task.key} · ${ctx.t(task.blocker ? "blocked" : task.status)}`,
               detail: [task.worker, task.fixes ? `${task.fixes} ${ctx.t("fixes")}` : "",
+                task.status === "review" && task.fixesLeft != null ? `${ctx.t("remaining")}: ${task.fixesLeft}` : "",
                 task.peer ? `${ctx.t("peer")}: ${ctx.t(task.peer)}` : "",
                 task.blocker ? ctx.t(task.blocker) : task.verification && ["review", "accepted"].includes(task.status)
                   ? ctx.t(task.verification === "failed" ? "failedCheck" : task.verification) : ""].filter(Boolean).join(" · "),

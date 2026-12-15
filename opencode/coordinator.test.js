@@ -124,16 +124,65 @@ test("acceptance rejects a second root writing the same file and detects subsequ
   assert.equal(accepted.verification, "unverified")
 })
 
-test("an old task keeps its actual route visible and cannot send a fix to a previous provider selection", async (t) => {
+test("a model saved during Pair applies to new tasks without reactivation and cannot move an old conversation", async (t) => {
   const { pair, prompts } = await fixture(t)
   const done = await pair.run(request, tool())
-  await pair.setEnabled("sesA", false)
   await pair.save({ ...await pair.prefs(), worker: "p/other" })
-  const view = await pair.setEnabled("sesA", true)
+  const view = await pair.status("sesA")
   assert.equal(view.worker, "p/other")
+  assert.equal(view.settingsChanged, false)
   assert.equal(view.tasks[0].worker, "p/worker")
   await assert.rejects(pair.launch({ task_id: done.id, spec: "fix it" }, tool(), true), /route or instructions changed/)
   assert.equal(prompts.length, 1)
+  const next = await pair.run({ ...request, task_key: "second", request_id: "two" }, tool())
+  assert.equal(next.worker, "p/other")
+})
+
+test("saving max leaves a running high attempt alone; its next review and repair use max", async (t) => {
+  const { pair, ctx, children, finish } = await fixture(t)
+  ctx.model.list().find((m) => m.id === "worker").variants = [{ id: "high" }, { id: "max" }]
+  await pair.save({ ...await pair.prefs(), worker: "p/worker#high" })
+  const job = await pair.launch({ ...request, review: "independent" }, tool(), false)
+  await pair.save({ ...await pair.prefs(), worker: "p/worker#max" })
+  const view = await pair.status("sesA")
+  assert.equal(view.worker, "p/worker#max")
+  assert.equal(view.tasks[0].worker, "p/worker#high")
+  assert.equal(children.get(job.id).model.variant, "high")
+  const variants = []
+  ctx.session.wait = async ({ sessionID }) => {
+    const child = children.get(sessionID)
+    variants.push(child.model.variant)
+    if (child.agent === "pair-reviewer") {
+      await pair.verdict({ ...tool(sessionID), agent: "pair-reviewer" }, {
+        state: variants.length === 2 ? "changes" : "pass", report: "Verified output against input.",
+      })
+    }
+    finish(sessionID)
+  }
+  const [receipt] = (await pair.join({ task_id: job.id }, tool())).tasks
+  assert.deepEqual(variants, ["high", "max", "max", "max"])
+  assert.equal(receipt.worker, "p/worker#max")
+  assert.equal(receipt.fixesLeft, 1)
+  assert.equal(receipt.peer, "pass")
+})
+
+test("two automatic fixes exhaust the shared repair budget and give actionable feedback", async (t) => {
+  const { pair, ctx, children, finish } = await fixture(t)
+  let count = 0
+  ctx.session.wait = async ({ sessionID }) => {
+    if (children.get(sessionID).agent === "pair-reviewer") {
+      await pair.verdict({ ...tool(sessionID), agent: "pair-reviewer" },
+        { state: "changes", report: `Reproduced defect ${++count}` })
+    }
+    finish(sessionID)
+  }
+  const receipt = await pair.run({ ...request, review: "independent" }, tool())
+  assert.equal(receipt.attempts, 3)
+  assert.equal(receipt.fixesLeft, 0)
+  assert.match(receipt.next, /Do not call pair_fix/)
+  await assert.rejects(pair.launch({ task_id: receipt.id, spec: "another fix" }, tool(), true), /2\/2 repair rounds/)
+  await pair.save({ ...await pair.prefs(), maxFixes: 3 })
+  assert.equal((await pair.result("sesA", { task_id: receipt.id })).fixesLeft, 1)
 })
 
 test("duplicate requests reserve one child; changes to the contract are rejected", async (t) => {

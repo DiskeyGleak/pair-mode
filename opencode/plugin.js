@@ -211,7 +211,7 @@ export default Plugin.define({
       registerTool(editor, "pair_delegate", "Start an independent file-scoped worker asynchronously. Join using pair_wait.", object({
         task_key, files, spec: string, request_id, inputs: files, checks, review,
       }, ["task_key", "files", "spec"]), (input, tool) => pair.launch(input, tool, false))
-      registerTool(editor, "pair_fix", "Send the failing check and a narrower fix brief to the same worker.", object({
+      registerTool(editor, "pair_fix", "Send a narrower fix brief to the same worker only if fixesLeft > 0. Automatic repairs count toward this limit.", object({
         task_id: string, spec: string,
       }), (input, tool) => pair.launch(input, tool, true))
       registerTool(editor, "pair_wait", "Join one task or all new tasks. Includes checks, bounded repairs, independent review when required, and compact diffs.",
@@ -255,7 +255,7 @@ export default Plugin.define({
             if (!["on", "off", "status"].includes(argument)) throw new PairError("Usage: /pair on|off|status")
             const view = argument === "status" ? await pair.status(sessionID) : await pair.setEnabled(sessionID, argument === "on")
             const work = view.tasks.map((task) => `${task.key}: ${task.status}`).join(", ")
-            return `Pair Mode ${view.enabled ? "on" : "off"}. Lead: ${view.lead || "unset"}; Worker: ${view.worker || "unset"}.${work ? ` Tasks: ${work}.` : ""}`
+            return `Pair Mode ${view.enabled ? "on" : "off"}. Lead: ${view.lead || "unset"}; Next worker: ${view.worker || "unset"}.${work ? ` Tasks: ${work}.` : ""}`
           }
           let text
           try { text = await report() }

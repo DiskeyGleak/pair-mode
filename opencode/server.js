@@ -448,8 +448,14 @@ var scope = (task) => [...task.paths, ...task.readPaths ?? []];
 var conflicts = (other, task) => other.paths.some((path) => scope(task).includes(path)) || task.paths.some((path) => scope(other).includes(path));
 var claimed = (ledger, file) => allTasks(ledger).find((task) => reserved(task) && scope(task).includes(file));
 var routeName = (model) => `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`;
+var sameModel = (a, b) => a.providerID === b.providerID && a.id === b.id;
 var missing = (error) => error?.status === 404 || error?.response?.status === 404 || error?.type === "session.not-found" || error?._tag === "SessionNotFoundError";
-function summary(task) {
+function budget(task, tasks, config) {
+  const used = tasks.reduce((sum, item) => sum + (item.key === task.key ? item.attempts : 0), 0);
+  const attemptsLeft = Math.max(0, config.maxAttempts - used);
+  return { attemptsLeft, fixesLeft: Math.max(0, Math.min(config.maxFixes - task.fixes, attemptsLeft)) };
+}
+function summary(task, tasks, config) {
   const { id, key, attempts, fixes, status, files, route, verification, request } = task;
   return {
     id,
@@ -464,7 +470,8 @@ function summary(task) {
     ...request ? { request } : {},
     ...task.blocker ? { blocker: task.blocker } : {},
     ...task.reviewOf ? { reviewing: task.reviewOf } : {},
-    ...task.needsReview ? { peer: task.peer?.state ?? "pending" } : {}
+    ...task.needsReview ? { peer: task.peer?.state ?? "pending" } : {},
+    ...!task.reviewOf && status !== "accepted" ? budget(task, tasks, config) : {}
   };
 }
 function usage(session) {
@@ -506,9 +513,9 @@ function coordinator(ctx) {
     return root;
   }
   function routes(config, inventory) {
+    modelRef(config.worker, inventory, "Worker");
     return {
       lead: modelRef(config.lead, inventory, "Lead"),
-      worker: modelRef(config.worker, inventory, "Worker"),
       leadNote: config.leadNote,
       workerNote: config.workerNote,
       mode: config.mode
@@ -547,10 +554,10 @@ function coordinator(ctx) {
       enabled: !!root?.enabled,
       busy: busy(native),
       lead: pinned ? routeName(pinned.lead) : config.lead,
-      worker: pinned ? routeName(pinned.worker) : config.worker,
+      worker: config.worker,
       mode: (pinned ?? config).mode ?? "auto",
-      settingsChanged: !!pinned && (routeName(pinned.lead) !== config.lead || (pinned.mode ?? "auto") !== config.mode || routeName(pinned.worker) !== config.worker || pinned.leadNote !== config.leadNote || pinned.workerNote !== config.workerNote),
-      tasks: [...current, ...history].map(summary),
+      settingsChanged: !!pinned && (routeName(pinned.lead) !== config.lead || (pinned.mode ?? "auto") !== config.mode || pinned.leadNote !== config.leadNote || pinned.workerNote !== config.workerNote),
+      tasks: [...current, ...history].map((task) => summary(task, tasks, config)),
       total: jobs.length,
       pending: current.length,
       slots: Math.max(0, config.maxParallel - tasks.filter(active).length),
@@ -709,20 +716,19 @@ function coordinator(ctx) {
     await ctx.permission.assert({ sessionID: parentID, agent: tool.agent, source, action: "subagent", resources: [workerAgent], save: [workerAgent] });
     if (!fix) await allowRead(tool, plan.fields.paths);
     const [inventory, native, child] = await Promise.all([models(), rootSession(parentID), original ? session(original.id) : null]);
-    const workerRoute = modelRef(routeName(selected.pinned.worker), inventory, "Worker");
     modelRef(routeName(selected.pinned.lead), inventory, "Lead");
     const task = await serial(async () => {
       tool.signal.throwIfAborted();
       const [ledger, config] = await Promise.all([state(), prefs()]);
       const record = ledger[parentID];
       assertLead(record, native, tool.agent);
-      if (!sameRoute(workerRoute, record.pinned.worker)) throw new PairError("Worker route changed; retry with the current settings.");
       const tasks = record.tasks;
       const repeated = replay(tasks);
       if (repeated) return repeated;
+      const workerRoute = modelRef(config.worker, inventory, "Worker");
       const existing = fix ? tasks.find((item) => item.id === input.task_id) : void 0;
       if (fix && !existing) throw new PairError("Select a worker from this session.");
-      if (existing && (!sameRoute(existing.route, workerRoute) || existing.note !== record.pinned.workerNote)) {
+      if (existing && (!sameModel(existing.route, workerRoute) || existing.note !== record.pinned.workerNote)) {
         throw new PairError("Worker route or instructions changed. Start a new task instead of continuing the old worker.");
       }
       const { key, files, paths, inputs, readPaths = [] } = existing ?? plan.fields;
@@ -735,10 +741,11 @@ function coordinator(ctx) {
       const overlap = paths.map((path) => claimed(ledger, path)).find(Boolean) ?? allTasks(ledger).find((item) => reserved(item) && item.paths.some((path) => readPaths.includes(path)));
       if (overlap) throw new PairError(`Files overlap with ${overlap.key}. Wait for that worker.`);
       if (tasks.filter(active).length >= config.maxParallel) throw new PairError("No free slots. Join one task with pair_wait(task_id) before launching more.");
-      if (tasks.filter((item) => item.key === key).reduce((sum, item) => sum + item.attempts, 0) >= config.maxAttempts) {
-        throw new PairError(`Attempt budget exhausted for ${key}.`);
+      const left = budget(existing ?? { key, fixes: 0 }, tasks, config);
+      if (!left.attemptsLeft) {
+        throw new PairError(`Attempt budget exhausted for ${key} (${config.maxAttempts}/${config.maxAttempts} including initial runs). Stop retrying and resolve with the Lead.`);
       }
-      if (existing && existing.fixes >= config.maxFixes) throw new PairError(`Fix budget exhausted for ${key}.`);
+      if (existing && !left.fixesLeft) throw new PairError(`Fix budget exhausted for ${key}: ${existing.fixes}/${config.maxFixes} repair rounds used, including automatic fixes. Do not retry pair_fix. Inspect pair_result; use a scoped Lead correction (pair_smart_fix in Strict) and pair_verify, or report the blocker.`);
       const task2 = existing ?? {
         id: `ses_pair${randomUUID().replaceAll("-", "")}`,
         ...plan.fields,
@@ -756,6 +763,7 @@ function coordinator(ctx) {
           throw new PairError("The original worker is active or no longer belongs to this task.");
         }
         task2.previousIdle = child.time.idle ?? 0;
+        task2.route = workerRoute;
         task2.fixes++;
         delete task2.revision;
         delete task2.verification;
@@ -847,7 +855,7 @@ function coordinator(ctx) {
       launches.delete(task.id);
     }
     const [root, config] = await Promise.all([state(), prefs()]);
-    return { id: task.id, replay: false, slots: Math.max(0, config.maxParallel - root[parentID].tasks.filter(active).length) };
+    return { id: task.id, replay: false, worker: routeName(task.route), slots: Math.max(0, config.maxParallel - root[parentID].tasks.filter(active).length) };
   }
   async function wait(id, signal, taskID) {
     const started = Date.now();
@@ -920,17 +928,19 @@ function coordinator(ctx) {
     await allowRead(tool, scope(owner));
     const delta = await changes(owner, 24e3);
     if (await revision(owner) !== receipt.revision) throw new PairError("Stale revision. Reverify before review.");
+    const inventory = await models();
     const task = await serial(async () => {
       const [ledger, config] = await Promise.all([state(), prefs()]);
       const root = ledger[id];
       const current = reviewable(ledger, id, input, native, tool.agent);
-      if (current.revision !== receipt.revision || current.attempts !== receipt.attempts || !sameRoute(current.route, root.pinned.worker)) throw new PairError("Review target or route changed.");
+      if (current.revision !== receipt.revision || current.attempts !== receipt.attempts) throw new PairError("Review target changed.");
+      const route = modelRef(config.worker, inventory, "Reviewer");
       if (root.tasks.filter(active).length >= config.maxParallel) throw new PairError("No free reviewer slot. Join another worker first.");
       const peer = {
         id: `ses_pair${randomUUID().replaceAll("-", "")}`,
         messageID: `msg_pair${randomUUID().replaceAll("-", "")}`,
         key: `review:${current.key}`,
-        route: current.route,
+        route,
         directory: current.directory,
         files: [],
         paths: [],
@@ -965,14 +975,16 @@ function coordinator(ctx) {
     await wait(id, tool.signal, task.id);
   }
   async function result(id, input, tool) {
-    const native = await rootSession(id);
-    let task = find((await state())[id], input);
+    const [native, config] = await Promise.all([rootSession(id), prefs()]);
+    let root = (await state())[id];
+    let task = find(root, input);
     if (active(task)) {
       await reconcile([task]);
-      task = find((await state())[id], input);
+      root = (await state())[id];
+      task = find(root, input);
     }
     const receipt = {
-      ...summary(task),
+      ...summary(task, root.tasks, config),
       files: task.files,
       checks: task.checks ?? [],
       results: task.verification?.results ?? [],
@@ -980,6 +992,9 @@ function coordinator(ctx) {
       usage: usage(task),
       ...task.peer && { reviewer: task.peer }
     };
+    if (receipt.fixesLeft === 0 && task.status === "review" && (receipt.peer === "changes" || receipt.verification === "failed")) {
+      receipt.next = "No repair rounds left. Do not call pair_fix. Lead: correct in scope (pair_smart_fix in Strict), then pair_verify, or report the blocker.";
+    }
     if (tool && !task.reviewOf && task.revision && !reserved(task) && sameDirectory(task.directory, native.location.directory)) {
       await allowRead(tool, task.paths);
       receipt.changes = await changes(task, input.detail ? 24e3 : 3e3);
@@ -1094,9 +1109,9 @@ function coordinator(ctx) {
 ${checked.reviewer.report}`;
       } else break;
       if (recheck || failures.has(fingerprint)) break;
-      const config = await prefs();
-      const used = root.tasks.filter((item) => item.key === checked.key).reduce((sum, item) => sum + item.attempts, 0);
-      if (checked.fixes >= config.maxFixes || used >= config.maxAttempts) break;
+      if (!checked.fixesLeft) break;
+      const next = modelRef((await prefs()).worker, await models(), "Worker");
+      if (!sameModel(task.route, next)) break;
       failures.add(fingerprint);
       await launch({ ...target, attempt: checked.attempts, spec }, tool, true);
     }
@@ -1525,7 +1540,7 @@ var plugin_default = Plugin.define({
         checks,
         review
       }, ["task_key", "files", "spec"]), (input, tool) => pair.launch(input, tool, false));
-      registerTool(editor, "pair_fix", "Send the failing check and a narrower fix brief to the same worker.", object({
+      registerTool(editor, "pair_fix", "Send a narrower fix brief to the same worker only if fixesLeft > 0. Automatic repairs count toward this limit.", object({
         task_id: string,
         spec: string
       }), (input, tool) => pair.launch(input, tool, true));
@@ -1598,7 +1613,7 @@ var plugin_default = Plugin.define({
             if (!["on", "off", "status"].includes(argument)) throw new PairError("Usage: /pair on|off|status");
             const view = argument === "status" ? await pair.status(sessionID) : await pair.setEnabled(sessionID, argument === "on");
             const work = view.tasks.map((task) => `${task.key}: ${task.status}`).join(", ");
-            return `Pair Mode ${view.enabled ? "on" : "off"}. Lead: ${view.lead || "unset"}; Worker: ${view.worker || "unset"}.${work ? ` Tasks: ${work}.` : ""}`;
+            return `Pair Mode ${view.enabled ? "on" : "off"}. Lead: ${view.lead || "unset"}; Next worker: ${view.worker || "unset"}.${work ? ` Tasks: ${work}.` : ""}`;
           };
           let text;
           try {
