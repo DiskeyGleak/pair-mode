@@ -509,3 +509,135 @@ test("quick acceptance requires the project's exact check, an existing small dif
   const larger = await pair.quick({ ...input, auto_accept: true }, tool())
   assert.equal(larger.status, "review")
 })
+
+test("adaptive effort starts at medium, escalates to high on repair, and quick_fix uses low", async (t) => {
+  const { pair, ctx, children, write, finish } = await fixture(t, {
+    checks: { ok: [process.execPath, "-e", "process.exit(require('fs').readFileSync('answer.txt','utf8')==='42'?0:1)"] },
+  })
+  ctx.model.list().find((m) => m.id === "worker").variants = [{ id: "low" }, { id: "medium" }, { id: "high" }]
+  await pair.save({ ...await pair.prefs(), worker: "p/worker#high", adaptiveEffort: true })
+  const seenVariants = []
+  let runs = 0
+  ctx.session.wait = ({ sessionID }) => {
+    seenVariants.push(children.get(sessionID).model.variant)
+    write(++runs === 1 ? "41" : "42")
+    finish(sessionID)
+  }
+  const done = await pair.run({ ...request, checks: ["ok"] }, tool())
+  assert.equal(done.fixes, 1)
+  assert.deepEqual(seenVariants, ["medium", "high"])
+  // pair_quick_fix drops to low when available
+  const quickSeen = []
+  ctx.session.wait = ({ sessionID }) => { quickSeen.push(children.get(sessionID).model.variant); write("42"); finish(sessionID) }
+  await pair.quick({ file: "answer.txt", task_key: "tiny", spec: "Quick edit" }, tool())
+  assert.deepEqual(quickSeen, ["low"])
+})
+
+test("auto-compacts bloated worker context before repair and refreshes previousIdle", async (t) => {
+  const { pair, ctx, children, write, finish } = await fixture(t)
+  let compacted = 0
+  ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "x".repeat(500_000) }] }]
+  ctx.session.compact = ({ sessionID }) => {
+    compacted++
+    children.get(sessionID).time.busy = 900
+  }
+  const origWait = ctx.session.wait
+  ctx.session.wait = ({ sessionID }) => origWait({ sessionID })
+  write("41")
+  const done = await pair.run(request, tool())
+  assert.equal(compacted, 0)
+  await pair.launch({ task_id: done.id, spec: "Fix to 42" }, tool(), true)
+  assert.equal(compacted, 1)
+  write("42")
+  const [fixed] = (await pair.join({ task_id: done.id }, tool())).tasks
+  assert.equal(fixed.status, "review")
+  assert.equal(fixed.fixes, 1)
+})
+
+test("warm worker continuation reuses lean session without double-counting usage, and falls back when bloated", async (t) => {
+  const { pair, ctx, children, prompts, write, finish } = await fixture(t)
+  let activeContextChars = 50_000
+  ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "x".repeat(activeContextChars) }] }]
+  ctx.session.wait = ({ sessionID }) => {
+    const child = children.get(sessionID)
+    child.cost = (child.cost ?? 0) + 0.05
+    child.tokens = { input: 1000, output: 200, reasoning: 100, cache: { read: 500, write: 0 } }
+    write("42")
+    finish(sessionID)
+  }
+  const first = await pair.run(request, tool())
+  await pair.accept("sesA", "build", { task_id: first.id, revision: first.revision, evidence })
+  // Lean session: Task 2 continues on the exact same OpenCode child session
+  const second = await pair.run({ ...request, request_id: "two", task_key: "second", continue_from: first.id }, tool())
+  assert.equal(second.continuedFrom, first.id)
+  assert.equal(prompts[1].sessionID, prompts[0].sessionID)
+  // Usage deduplicates by underlying OpenCode session (1 unique session, not 2)
+  const view = await pair.status("sesA")
+  assert.equal(view.total, 2)
+  assert.equal(view.usage.workers.workers, 1)
+  assert.equal(view.usage.workers.cost, 0.1)
+  await pair.accept("sesA", "build", { task_id: second.id, revision: second.revision, evidence })
+
+  // Bloated session (>400K chars): cleanly falls back to a fresh session
+  activeContextChars = 450_000
+  const third = await pair.run({ ...request, request_id: "three", task_key: "third", continue_from: second.id }, tool())
+  assert.equal(third.continuedFrom, undefined)
+  assert.notEqual(prompts[2].sessionID, prompts[0].sessionID)
+})
+
+test("pair_verify(review='independent') escalates a Lead-reviewed task on demand without rerunning green checks", async (t) => {
+  const { pair, ctx, children, write, finish, permissions } = await fixture(t, { checks: { ok: [process.execPath, "--version"] } })
+  let reviewed = 0
+  ctx.session.wait = async ({ sessionID }) => {
+    const child = children.get(sessionID)
+    if (child.agent === "pair-reviewer") {
+      reviewed++
+      await pair.verdict({ ...tool(sessionID), agent: "pair-reviewer" }, { state: "pass", report: "Escalated review passed." })
+    } else write("42")
+    finish(sessionID)
+  }
+  const done = await pair.run({ ...request, checks: ["ok"] }, tool())
+  assert.equal(done.peer, undefined)
+  assert.equal(done.verification, "verified")
+  const shellBefore = permissions.filter((p) => p.action === "shell").length
+  const escalated = await pair.finish({ task_id: done.id, review: "independent" }, tool(), true)
+  assert.equal(reviewed, 1)
+  assert.equal(escalated.peer, "pass")
+  assert.equal(permissions.filter((p) => p.action === "shell").length, shellBefore)
+})
+
+test("pair_wait(any=true) wakes as soon as the first parallel worker finishes", async (t) => {
+  const { pair, ctx, finish } = await fixture(t)
+  const slowGate = Promise.withResolvers()
+  const a = await pair.launch({ ...request, request_id: "pa", task_key: "pa", files: ["a.txt"], inputs: [] }, tool(), false)
+  const b = await pair.launch({ ...request, request_id: "pb", task_key: "pb", files: ["b.txt"], inputs: [] }, tool(), false)
+  ctx.session.wait = async ({ sessionID }, opts) => {
+    if (sessionID === a.id) {
+      await new Promise((resolve) => {
+        opts?.signal?.addEventListener("abort", resolve, { once: true })
+        slowGate.promise.then(resolve)
+      })
+      return
+    }
+    finish(sessionID)
+  }
+  const first = await pair.join({ any: true }, tool())
+  assert.equal(first.tasks.length, 1)
+  assert.equal(first.tasks[0].id, b.id)
+  assert.equal(first.pending, 1)
+  finish(a.id)
+  slowGate.resolve()
+  const rest = await pair.join({}, tool())
+  assert.equal(rest.tasks.length, 1)
+  assert.equal(rest.tasks[0].id, a.id)
+})
+
+test("large input file injects a compact symbol map into the initial worker brief", async (t) => {
+  const { pair, prompts, write } = await fixture(t)
+  const bigPy = ["class Router:", "    def route(self, goal):", "        return goal", ...Array.from({ length: 300 }, (_, i) => `# line ${i} ${"x".repeat(25)}`)].join("\n")
+  write(bigPy, "router.py")
+  await pair.run({ ...request, files: ["out.py"], inputs: ["router.py"] }, tool())
+  assert.match(prompts[0].text, /Reference symbol map/)
+  assert.match(prompts[0].text, /L1: Router/)
+  assert.match(prompts[0].text, /L2: route\(self, goal\)/)
+})

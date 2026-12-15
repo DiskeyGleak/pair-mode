@@ -15,6 +15,7 @@ const words = {
     nextWorker: "Next worker", workerSaved: "Saved for next launch", remaining: "repairs left",
     mode: "Delegation", auto: "Auto", economy: "Economy", strict: "Strict",
     defaultReview: "Default review", reviewLead: "Lead review", reviewAuto: "Auto (large diffs)", reviewIndependent: "Independent",
+    adaptiveEffort: "Adaptive effort", adaptiveOn: "Medium first, high on retry", adaptiveOff: "Always use worker variant",
     blocked: "Blocked", decision: "Decision needed", scope: "Scope change needed", environment: "Environment issue",
     busy: "The root session is busy.", starting: "Starting", running: "Working", review: "Worker done · awaiting review",
     accepted: "Accepted by Lead", failed: "Worker failed", interrupted: "Interrupted",
@@ -35,6 +36,7 @@ const words = {
     nextWorker: "Следующий исполнитель", workerSaved: "Сохранено для следующего запуска", remaining: "осталось исправлений",
     mode: "Делегирование", auto: "Авто", economy: "Экономный", strict: "Строгий",
     defaultReview: "Ревью по умолчанию", reviewLead: "Ведущий", reviewAuto: "Авто (крупные правки)", reviewIndependent: "Независимое",
+    adaptiveEffort: "Адаптивное усилие", adaptiveOn: "Medium сначала, high при повторе", adaptiveOff: "Всегда вариант исполнителя",
     blocked: "Приостановлено", decision: "Нужно решение", scope: "Нужно изменить границы", environment: "Ошибка окружения",
     busy: "Основная сессия занята.", starting: "Запуск", running: "В работе", review: "Исполнитель завершил · ждёт проверки",
     accepted: "Принято ведущим", failed: "Ошибка исполнителя", interrupted: "Прервано",
@@ -179,6 +181,14 @@ function Settings({ ctx, session: target, onSaved }) {
                 { value: "independent", label: t("reviewIndependent") },
               ]}
               onChange={(defaultReview) => update("defaultReview", defaultReview)} disabled={saving() || loading()} />
+          </ui.SettingsRow>
+          <ui.SettingsRow title={t("adaptiveEffort")}>
+            <ui.Select label={t("adaptiveEffort")} value={String(fields().adaptiveEffort ?? true)}
+              options={[
+                { value: "true", label: t("adaptiveOn") },
+                { value: "false", label: t("adaptiveOff") },
+              ]}
+              onChange={(value) => update("adaptiveEffort", value === "true")} disabled={saving() || loading()} />
           </ui.SettingsRow>
           <For each={[["maxParallel", 1, 8], ["maxAttempts", 1, 64], ["maxFixes", 0, 10]]}>{([key, min, max]) =>
             <ui.SettingsRow title={t(key)}>

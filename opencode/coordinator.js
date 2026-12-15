@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto"
 import { relative } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import {
-  active, brief, fileScope, modelRef, PairError, reviewerAgent, reviewVerdictMax, sameRoute, settings, workerAgent,
+  active, brief, compactThresholdChars, fileScope, modelRef, PairError, resolveWorkerRoute, reviewerAgent,
+  reviewVerdictMax, sameRoute, settings, warmReuseMaxChars, workerAgent,
 } from "./policy.js"
 import { checkVector, commands, contract, digest, revisions, runCheck } from "./contract.js"
 import { capture, captureReview, changes, forget, originalBrief, requiresReview, reviewDelta } from "./changes.js"
+import { symbolMap } from "./symbols.js"
 
 const ledgerKey = "sessions-v1"
 // Hot reload can leave an executor from the previous registration in flight.
@@ -30,10 +32,15 @@ function checkSerial(job) {
 }
 
 export const data = (response) => response && Object.hasOwn(response, "data") ? response.data : response
+export const sessionOf = (task) => task.sessionID ?? task.id
 const busy = (session) => (session.time.busy ?? 0) > (session.time.idle ?? 0)
 const sameDirectory = (a, b) => relative(a, b) === ""
 const allTasks = (ledger) => Object.values(ledger).flatMap((root) => root.tasks)
-export const workerFor = (ledger, id) => allTasks(ledger).find((task) => task.id === id)
+const taskById = (ledger, id) => allTasks(ledger).find((task) => task.id === id)
+export const workerFor = (ledger, sessionID) => {
+  const matches = allTasks(ledger).filter((task) => sessionOf(task) === sessionID)
+  return matches.find(active) ?? matches.findLast((task) => !task.superseded) ?? matches.at(-1)
+}
 const reserved = (task) => active(task) || checking.has(task.id)
 const scope = (task) => [...task.paths, ...(task.readPaths ?? [])]
 const conflicts = (other, task) => other.paths.some((path) => scope(task).includes(path)) ||
@@ -61,6 +68,7 @@ function summary(task, tasks, config) {
     ...(task.blocker ? { blocker: task.blocker } : {}),
     ...(task.reviewOf ? { reviewing: task.reviewOf } : {}),
     ...(task.needsReview ? { peer: task.peer?.state ?? "pending" } : {}),
+    ...(task.continuedFrom ? { continuedFrom: task.continuedFrom } : {}),
     ...(!task.reviewOf && status !== "accepted" && tasks && config ? budget(task, tasks, config) : {}),
   }
 }
@@ -70,11 +78,16 @@ function usage(session) {
 }
 
 function workerUsage(tasks) {
-  const known = tasks.filter((task) => task.tokens)
+  // Deduplicate by underlying OpenCode session so warm-continued tasks never
+  // double-count cumulative session tokens or USD cost.
+  const latestBySession = new Map()
+  for (const task of tasks) latestBySession.set(sessionOf(task), task)
+  const unique = [...latestBySession.values()]
+  const known = unique.filter((task) => task.tokens)
   const sum = (get) => known.reduce((total, task) => total + get(task.tokens), 0)
   return {
-    workers: tasks.length, reported: known.length,
-    cost: tasks.every((task) => Number.isFinite(task.cost)) ? tasks.reduce((n, task) => n + task.cost, 0) : null,
+    workers: unique.length, reported: known.length,
+    cost: unique.every((task) => Number.isFinite(task.cost)) ? unique.reduce((n, task) => n + task.cost, 0) : null,
     tokens: !known.length ? null : {
       input: sum((t) => t.input), output: sum((t) => t.output), reasoning: sum((t) => t.reasoning),
       cache: { read: sum((t) => t.cache.read), write: sum((t) => t.cache.write) },
@@ -116,11 +129,20 @@ export function coordinator(ctx) {
   const prefs = async () => {
     const saved = await ctx.storage.get(prefsKey)
     return saved
-      ? { mode: "auto", defaultReview: "lead", reviewer: "", ...saved }
+      ? { mode: "auto", defaultReview: "lead", adaptiveEffort: true, reviewer: "", ...saved }
       : { ...settings(ctx.options), revision: 0 }
   }
   const session = async (id) => data(await ctx.session.get({ sessionID: id }))
   const models = async () => data(await ctx.model.list({ types: ["chat"] }))
+
+  async function contextChars(sessionID) {
+    if (!ctx.session.context) return 0
+    try {
+      const messages = data(await ctx.session.context({ sessionID }))
+      if (!Array.isArray(messages)) return 0
+      return JSON.stringify(messages).length
+    } catch { return 0 }
+  }
 
   async function rootSession(id) {
     if (typeof id !== "string" || !/^ses[a-zA-Z0-9_-]{1,125}$/.test(id)) throw new PairError("Invalid OpenCode session ID.")
@@ -184,6 +206,7 @@ export function coordinator(ctx) {
       reviewer: config.reviewer || config.worker,
       mode: (pinned ?? config).mode ?? "auto",
       defaultReview: (pinned ?? config).defaultReview ?? "lead",
+      adaptiveEffort: config.adaptiveEffort ?? true,
       settingsChanged: !!pinned && (routeName(pinned.lead) !== config.lead ||
         (pinned.mode ?? "auto") !== config.mode || (pinned.defaultReview ?? "lead") !== (config.defaultReview ?? "lead") ||
         pinned.leadNote !== config.leadNote || pinned.workerNote !== config.workerNote),
@@ -209,7 +232,7 @@ export function coordinator(ctx) {
     const updates = await Promise.all(tasks.filter((task) => active(task) && !launches.has(task.id)).map(async (task) => {
       let native
       try {
-        native = await session(task.id)
+        native = await session(sessionOf(task))
       } catch (error) {
         if (!missing(error)) throw error
       }
@@ -240,11 +263,11 @@ export function coordinator(ctx) {
     await serial(async () => {
       const ledger = await state()
       for (const { task, patch } of updates.filter(Boolean)) {
-        const latest = workerFor(ledger, task.id)
+        const latest = taskById(ledger, task.id)
         if (latest?.attempts !== task.attempts || latest.status !== task.status || launches.has(task.id)) continue
         Object.assign(latest, patch)
         if (latest.reviewOf && !active(latest)) {
-          const owner = workerFor(ledger, latest.reviewOf)
+          const owner = taskById(ledger, latest.reviewOf)
           if (owner?.reviewID === latest.id && owner.revision === latest.targetRevision) {
             owner.peer = latest.status === "reviewed" && latest.verdict ? latest.verdict : { state: "incomplete" }
           }
@@ -262,7 +285,7 @@ export function coordinator(ctx) {
       if (!task || !active(task) || task.messageID !== inboxID) return
       task.status = "interrupted"
       if (task.reviewOf) {
-        const owner = workerFor(ledger, task.reviewOf)
+        const owner = taskById(ledger, task.reviewOf)
         if (owner?.reviewID === task.id) owner.peer = { state: "incomplete" }
       }
       await ctx.storage.set(ledgerKey, ledger)
@@ -346,6 +369,9 @@ export function coordinator(ctx) {
     if (fix && input.review !== undefined && !["lead", "auto", "independent"].includes(input.review)) {
       throw new PairError("Invalid review policy.")
     }
+    if (input.effort !== undefined && !["auto", "low", "medium", "high"].includes(input.effort)) {
+      throw new PairError("Invalid effort level. Use auto, low, medium, or high.")
+    }
     const replay = (tasks) => {
       if (!plan?.fields.request) return
       const task = tasks.find((item) => item.request === plan.fields.request)
@@ -361,7 +387,16 @@ export function coordinator(ctx) {
     const source = { type: "tool", messageID: tool.messageID, id: tool.id }
     await ctx.permission.assert({ sessionID: parentID, agent: tool.agent, source, action: "subagent", resources: [workerAgent], save: [workerAgent] })
     if (!fix) await allowRead(tool, plan.fields.paths)
-    const [inventory, native, child] = await Promise.all([models(), rootSession(parentID), original ? session(original.id) : null])
+    const warmCandidate = !fix && input.continue_from
+      ? selected.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && item.created && !item.superseded)
+      : null
+    const [inventory, native, child, warmSession, warmChars] = await Promise.all([
+      models(),
+      rootSession(parentID),
+      original ? session(sessionOf(original)) : null,
+      warmCandidate ? session(sessionOf(warmCandidate)).catch(() => null) : null,
+      warmCandidate ? contextChars(sessionOf(warmCandidate)) : 0,
+    ])
     modelRef(routeName(selected.pinned.lead), inventory, "Lead")
     const task = await serial(async () => {
       tool.signal.throwIfAborted()
@@ -372,14 +407,14 @@ export function coordinator(ctx) {
       const repeated = replay(tasks)
       if (repeated) return repeated
       // Resolve after permission prompts, in the same serialized section as save().
-      const workerRoute = modelRef(config.worker, inventory, "Worker")
+      const workerRoute = resolveWorkerRoute(config, inventory, { effort: input.effort, quick: !!input._quick, fix })
       const existing = fix ? tasks.find((item) => item.id === input.task_id) : undefined
       if (fix && !existing) throw new PairError("Select a worker from this session.")
       if (existing && (!sameModel(existing.route, workerRoute) || existing.note !== record.pinned.workerNote)) {
         throw new PairError("Worker route or instructions changed. Start a new task instead of continuing the old worker.")
       }
       const { key, files, paths, inputs, readPaths = [] } = existing ?? plan.fields
-      if (existing && (reserved(existing) || existing.status === "accepted" || !existing.created ||
+      if (existing && (reserved(existing) || existing.status === "accepted" || existing.superseded || !existing.created ||
         existing.attempts !== original.attempts || (input.attempt !== undefined && existing.attempts !== input.attempt))) {
         throw new PairError("Only a finished, unaccepted native worker can be asked for a fix.")
       }
@@ -397,13 +432,31 @@ export function coordinator(ctx) {
         throw new PairError(`Attempt budget exhausted for ${key} (${config.maxAttempts}/${config.maxAttempts} including initial runs). Stop retrying and resolve with the Lead.`)
       }
       if (existing && !left.fixesLeft) throw new PairError(`Fix budget exhausted for ${key}: ${existing.fixes}/${config.maxFixes} repair rounds used, including automatic fixes. Do not retry pair_fix. Inspect pair_result; use a scoped Lead correction (pair_smart_fix in Strict) and pair_verify, or report the blocker.`)
+
+      // Optional warm-worker continuation across sequential related tasks when context is still lean.
+      const warmPrior = !existing && warmCandidate
+        ? tasks.find((item) => item.id === warmCandidate.id && !item.superseded && !reserved(item))
+        : null
+      const warmSid = warmPrior ? sessionOf(warmPrior) : null
+      const canContinue = !!(warmPrior && warmSession && !busy(warmSession) &&
+        warmSession.parentID === parentID &&
+        sameDirectory(warmPrior.directory, native.location.directory) &&
+        sameModel(warmPrior.route, workerRoute) &&
+        warmPrior.note === record.pinned.workerNote &&
+        warmChars < warmReuseMaxChars &&
+        !tasks.some((item) => reserved(item) && sessionOf(item) === warmSid))
+
+      const id = `ses_pair${randomUUID().replaceAll("-", "")}`
       const task = existing ?? {
-        id: `ses_pair${randomUUID().replaceAll("-", "")}`, ...plan.fields,
+        id,
+        ...(canContinue ? { sessionID: warmSid, continuedFrom: warmPrior.id, previousIdle: warmSession.time.idle ?? 0 } : {}),
+        ...plan.fields,
         spec: plan.spec,
-        directory: native.location.directory, attempts: 0, fixes: 0, created: false,
+        directory: native.location.directory, attempts: 0, fixes: 0, created: canContinue,
         route: workerRoute, note: record.pinned.workerNote, startedAt: Date.now(),
         needsReview: plan.fields.review === "independent",
       }
+      if (canContinue) warmPrior.superseded = true
       if (existing) {
         if (child.parentID !== parentID || busy(child) || !sameDirectory(child.location.directory, task.directory)) {
           throw new PairError("The original worker is active or no longer belongs to this task.")
@@ -441,20 +494,26 @@ export function coordinator(ctx) {
       return task
     })
     if (task.replay) return task
+    const outline = !fix && !task.continuedFrom
+      ? await symbolMap(task.directory, [...(task.inputs ?? []), ...task.files])
+      : ""
     const text = fix
       ? [
           `Pair repair (${task.key}, round ${task.fixes}):`,
           "", spec,
         ].join("\n")
       : [
-          `Pair task ${task.key}: implement the brief.`,
+          task.continuedFrom
+            ? `New Pair contract "${task.key}" (continuing warm session; re-read only files modified externally).`
+            : `Pair task ${task.key}: implement the brief.`,
           `Exact writable files: ${JSON.stringify(task.files)}`,
           ...(task.inputs?.length ? [`Reference files: ${JSON.stringify(task.inputs)}`] : []),
           ...(task.checks?.length ? [`Pair will run these named checks after you finish: ${task.checks.join(", ")}.`] : []),
-          ...(project?.context ? [`Project conventions: ${String(project.context).slice(0, 1200)}`] : []),
+          ...(project?.context && !task.continuedFrom ? [`Project conventions: ${String(project.context).slice(0, 1200)}`] : []),
+          ...(outline ? ["", "Reference symbol map (use read with offset/limit instead of full-file reads):", outline] : []),
           "", spec,
         ].join("\n")
-    return dispatch(task, tool, text, fix ? undefined : spec)
+    return dispatch(task, tool, text, fix ? undefined : spec, { compactIfLarge: fix })
   }
 
   async function allowRead(tool, paths) {
@@ -464,43 +523,72 @@ export function coordinator(ctx) {
     })
   }
 
-  async function dispatch(task, tool, text, baseline) {
+  async function dispatch(task, tool, text, baseline, { compactIfLarge = false } = {}) {
     const parentID = tool.sessionID
+    const sid = sessionOf(task)
     try {
       tool.signal.throwIfAborted()
       if (baseline) await capture(task, baseline)
       if (!task.created) {
         const child = data(await ctx.session.create({
-          id: task.id, parentID, agent: task.reviewOf ? reviewerAgent : workerAgent,
+          id: sid, parentID, agent: task.reviewOf ? reviewerAgent : workerAgent,
           model: task.route, title: `Pair: ${task.key}`,
           metadata: { pairModeWorker: true, ...(task.reviewOf && { pairReviewOf: task.reviewOf }) },
         }))
-        if (child.id !== task.id || child.parentID !== parentID || !sameDirectory(child.location.directory, task.directory)) {
+        if (child.id !== sid || child.parentID !== parentID || !sameDirectory(child.location.directory, task.directory)) {
           throw new PairError("OpenCode did not create the expected worker session.")
         }
       } else {
-        await ctx.session.switchModel({ sessionID: task.id, model: task.route })
+        await ctx.session.switchModel({ sessionID: sid, model: task.route })
+        // Compact bloated workers before a repair round so fixes don't drag 250K+ tokens of trial-and-error history.
+        if (compactIfLarge && !task.reviewOf && ctx.session.compact) {
+          const chars = await contextChars(sid)
+          if (chars >= compactThresholdChars) {
+            try {
+              await ctx.session.compact({ sessionID: sid, model: task.route })
+              if (ctx.session.wait) await ctx.session.wait({ sessionID: sid }, { signal: tool.signal })
+              const refreshed = await session(sid)
+              if (refreshed?.time?.idle !== undefined) {
+                task.previousIdle = refreshed.time.idle
+                await serial(async () => {
+                  const ledger = await state()
+                  const item = taskById(ledger, task.id)
+                  if (item) {
+                    item.previousIdle = refreshed.time.idle
+                    await ctx.storage.set(ledgerKey, ledger)
+                  }
+                })
+              }
+            } catch (error) {
+              if (tool.signal.aborted) throw error
+              /* Proceed with uncompacted repair if compaction fails transiently. */
+            }
+          }
+        }
       }
       await serial(async () => {
         const ledger = await state()
-        const item = workerFor(ledger, task.id)
+        const item = taskById(ledger, task.id)
         item.created = true
         item.status = "queued"
         await ctx.storage.set(ledgerKey, ledger)
       })
       tool.signal.throwIfAborted()
       await ctx.session.prompt({
-        sessionID: task.id, id: task.messageID,
+        sessionID: sid, id: task.messageID,
         text,
         delivery: "queue",
       })
     } catch (error) {
       await serial(async () => {
         const ledger = await state()
-        const item = workerFor(ledger, task.id)
+        const item = taskById(ledger, task.id)
         if (item?.attempts === task.attempts && active(item)) {
           item.status = "interrupted"
-          if (item.reviewOf) workerFor(ledger, item.reviewOf).peer = { state: "incomplete" }
+          if (item.reviewOf) {
+            const owner = taskById(ledger, item.reviewOf)
+            if (owner) owner.peer = { state: "incomplete" }
+          }
           await ctx.storage.set(ledgerKey, ledger)
         }
       })
@@ -509,7 +597,11 @@ export function coordinator(ctx) {
       launches.delete(task.id)
     }
     const [root, config] = await Promise.all([state(), prefs()])
-    return { id: task.id, replay: false, worker: routeName(task.route), slots: Math.max(0, config.maxParallel - root[parentID].tasks.filter(active).length) }
+    return {
+      id: task.id, replay: false, worker: routeName(task.route),
+      ...(task.continuedFrom ? { continuedFrom: task.continuedFrom } : {}),
+      slots: Math.max(0, config.maxParallel - root[parentID].tasks.filter(active).length),
+    }
   }
 
   async function wait(id, signal, taskID) {
@@ -518,6 +610,7 @@ export function coordinator(ctx) {
     while (true) {
       signal.throwIfAborted()
       const view = await status(id, joining)
+      const root = (await state())[id]
       const pending = view.tasks.filter((item) => (!taskID || item.id === taskID) && (active(item) || item.status === "checking"))
       for (const item of pending) joining.add(item.id)
       if (!pending.length) return view
@@ -526,9 +619,41 @@ export function coordinator(ctx) {
       }
       await Promise.all(pending.map(async (item) => {
         if (item.status !== "running") return delay(250, undefined, { signal })
-        try { await ctx.session.wait({ sessionID: item.id }, { signal }) }
+        const raw = root?.tasks.find((task) => task.id === item.id)
+        try { await ctx.session.wait({ sessionID: raw ? sessionOf(raw) : item.id }, { signal }) }
         catch (error) { if (!missing(error)) throw error }
       }))
+    }
+  }
+
+  async function waitAny(id, signal, taskIDs) {
+    const started = Date.now()
+    const targetSet = new Set(taskIDs)
+    while (true) {
+      signal.throwIfAborted()
+      await status(id)
+      const root = (await state())[id]
+      const targets = (root?.tasks ?? []).filter((task) => targetSet.has(task.id))
+      const settled = targets.filter((task) => !reserved(task))
+      if (settled.length) return settled
+      if (Date.now() - started > 120_000 && targets.every((task) => task.status !== "running")) {
+        throw new PairError("Workers are still pending. Claims remain held. Check native status or retry pair_wait.")
+      }
+      const raceAbort = new AbortController()
+      const combined = AbortSignal.any([signal, raceAbort.signal])
+      try {
+        await Promise.race(targets.map(async (task) => {
+          if (task.status !== "running") {
+            try { await delay(250, undefined, { signal: combined }) }
+            catch (error) { if (!combined.aborted) throw error }
+            return
+          }
+          try { await ctx.session.wait({ sessionID: sessionOf(task) }, { signal: combined }) }
+          catch (error) { if (!missing(error) && !combined.aborted) throw error }
+        }))
+      } finally {
+        raceAbort.abort()
+      }
     }
   }
 
@@ -585,7 +710,7 @@ export function coordinator(ctx) {
       : null
     const [inventory, priorSession] = await Promise.all([
       models(),
-      priorCandidate?.created ? session(priorCandidate.id).catch(() => null) : null,
+      priorCandidate?.created ? session(sessionOf(priorCandidate)).catch(() => null) : null,
     ])
     const currentRev = await revisions(owner)
     if (currentRev.combined !== receipt.revision) throw new PairError("Stale revision. Reverify before review.")
@@ -632,7 +757,10 @@ export function coordinator(ctx) {
       catch (error) { launches.delete(peer.id); throw error }
       return { task: peer, reused: canReuse }
     })
-    const delta = await reviewDelta(owner, reused, 4000)
+    const [delta, outline] = await Promise.all([
+      reviewDelta(owner, reused, 4000),
+      !reused ? symbolMap(owner.directory, owner.inputs ?? []) : "",
+    ])
     const promptText = reused
       ? [
           `Follow-up review (round ${task.attempts}) for task "${owner.key}".`,
@@ -651,6 +779,7 @@ export function coordinator(ctx) {
           ...(owner.inputs?.length ? [`Inputs: ${JSON.stringify(owner.inputs)}`] : []),
           `Checks: ${formatChecks(receipt.results)}`,
           ...(project?.context ? ["", `Project conventions:\n${String(project.context).slice(0, 1200)}`] : []),
+          ...(outline ? ["", "Reference symbol map (use read with offset/limit):", outline] : []),
           "",
           formatReviewDelta(delta),
         ].join("\n")
@@ -685,11 +814,11 @@ export function coordinator(ctx) {
       const diffLimit = input.detail ? 24000 : task.peer?.state === "pass" ? 0 : 6000
       receipt.changes = await changes(task, diffLimit)
       if (ctx.session.context && task.status === "review") {
-        const messages = data(await ctx.session.context({ sessionID: task.id }))
+        const messages = data(await ctx.session.context({ sessionID: sessionOf(task) }))
         const last = messages.findLast((message) => message.type === "assistant" || message.type === "user")
         if (last?.type === "assistant") {
           const text = last.content.filter((part) => part.type === "text").map((part) => part.text).join("\n")
-          if (text) receipt.workerReport = text.slice(0, input.detail ? 2400 : 600)
+          if (text) receipt.workerReport = text.slice(0, input.detail ? 2400 : 500)
         }
       }
     }
@@ -773,7 +902,7 @@ export function coordinator(ctx) {
             delete current.peer
             delete current.reviewID
           } else if (current.revision !== after.combined && current.reviewID) {
-            const reviewer = workerFor(ledger, current.reviewID)
+            const reviewer = taskById(ledger, current.reviewID)
             if (reviewer) reviewer.targetRevision = after.combined
           }
           current.revision = after.combined
@@ -790,6 +919,18 @@ export function coordinator(ctx) {
   async function finish(target, tool, recheck = false) {
     const rootID = tool.sessionID
     const failures = new Set()
+    // On-demand Step-4 escalation: pair_verify(task_id, review="independent")
+    if (recheck && target.review === "independent") {
+      const native = await rootSession(rootID)
+      await serial(async () => {
+        const ledger = await state()
+        const task = reviewable(ledger, rootID, target, native, tool.agent)
+        task.review = "independent"
+        task.needsReview = true
+        if (target.brief && !task.spec) task.spec = brief(target.brief, "Original brief")
+        await ctx.storage.set(ledgerKey, ledger)
+      })
+    }
     while (true) {
       await wait(rootID, tool.signal, target.task_id)
       const root = (await state())[rootID]
@@ -797,7 +938,11 @@ export function coordinator(ctx) {
       if (!root.enabled || task.status !== "review" || task.blocker) break
       if (task.reviewID && task.peer?.state === "pending") await wait(rootID, tool.signal, task.reviewID)
       let checked = await result(rootID, target)
-      if (recheck || (checked.checks.length && checked.verification === "unverified")) checked = await verify(target, tool)
+      const escalateOnly = recheck && target.review === "independent" &&
+        checked.verification !== "stale" && (!checked.checks.length || checked.verification === "verified")
+      if ((recheck && !escalateOnly) || (checked.checks.length && checked.verification === "unverified")) {
+        checked = await verify(target, tool)
+      }
       if (checked.verification === "stale") break
       let spec, fingerprint
       if (checked.verification === "failed") {
@@ -849,7 +994,7 @@ export function coordinator(ctx) {
   }
 
   async function quick(input, tool) {
-    const receipt = await run({ ...input, files: [input.file] }, tool)
+    const receipt = await run({ ...input, files: [input.file], _quick: true }, tool)
     const delta = receipt.changes
     const file = delta?.files?.[0]
     // Both the operator's per-file check and the Lead's explicit opt-in
@@ -875,17 +1020,21 @@ export function coordinator(ctx) {
     const jobs = input.task_id ? [find(root, input)] : root.tasks.filter((task) =>
       !task.reviewOf && (active(task) || (task.startedAt && !task.delivered && task.status !== "accepted")))
     if (jobs.some((task) => task.reviewOf)) throw new PairError("Join the implementation task, not its reviewer.")
+    let targets = jobs
+    if (input.any === true && !input.task_id && jobs.length > 1) {
+      targets = await waitAny(tool.sessionID, tool.signal, jobs.map((job) => job.id))
+    }
     // Run workers and read-only reviews concurrently; verify() serializes project checks.
-    const tasks = await Promise.all(jobs.map((job) => finish({ task_id: job.id }, tool)))
+    const tasks = await Promise.all(targets.map((job) => finish({ task_id: job.id }, tool)))
     const { pending, ready, slots } = await status(tool.sessionID)
     return { pending, ready, slots, tasks }
   }
 
   async function compact(id) {
-    const { enabled, lead, worker, reviewer, mode, defaultReview, pending, ready, slots, checks, settingsChanged } = await status(id)
+    const { enabled, lead, worker, reviewer, mode, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged } = await status(id)
     const tasks = (await state())[id]?.tasks ?? []
     const outstanding = tasks.filter((task) => !task.reviewOf && task.status !== "accepted")
-    return { enabled, lead, worker, reviewer, mode, defaultReview, pending, ready, slots, checks, settingsChanged,
+    return { enabled, lead, worker, reviewer, mode, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged,
       failed: outstanding.filter((task) => ["failed", "interrupted"].includes(task.status)).length,
       tasks: [...outstanding.filter(reserved), ...outstanding.filter((task) => !reserved(task)).slice(-10)]
         .map(({ id, key, status, blocker, peer }) => ({ id, key, status, blocker, peer: peer?.state })),

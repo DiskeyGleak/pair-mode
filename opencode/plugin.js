@@ -3,10 +3,11 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { claimed, coordinator, data, workerFor } from "./coordinator.js"
 import {
   active, brief, editInput, exactReplacement, fileKey, isThirdPartyPath, leadFiles, leadPatchInput, mutations, PairError,
-  reviewerAgent, reviewerInspectTools, reviewerTools, reviewLimits, reviewVerdictMax, sameRoute, workerAgent, workerPatchFiles, workerTools,
+  reviewerAgent, reviewerInspectTools, reviewerTools, reviewLimits, reviewVerdictMax, sameRoute, workerAgent, workerLimits, workerPatchFiles, workerTools,
 } from "./policy.js"
 import { leadPrompt, reviewerPrompt, workerPrompt } from "./prompts.js"
 import { object, Pair, string } from "./rpc.js"
+import { appendResultNote, capShellOutput, dedupeReadResult } from "./shaping.js"
 
 const pairTools = new Set(["pair_run", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"])
 const delegation = new Set(["subagent", "task", "workflow"])
@@ -35,6 +36,9 @@ export default Plugin.define({
     const grants = new Map()
     const fallbacks = new Map()
     const reviewCalls = new Map()
+    const workerCalls = new Map()
+    const workerNudges = new Map()
+    const seenReads = new Map()
 
     await ctx.agent.transform((editor) => {
       editor.update(reviewerAgent, (agent) => {
@@ -135,6 +139,20 @@ export default Plugin.define({
         if (event.tool === "shell" && event.input?.background === true) {
           deny("Run Worker shell commands in the foreground so they finish before the task is handed back.")
         }
+        if (event.tool !== "pair_block") {
+          const budgetKey = `${task.id}:${task.attempts ?? 1}`
+          const count = workerCalls.get(budgetKey) ?? 0
+          if (count >= workerLimits.hardCap) {
+            deny(`Worker call budget (${workerLimits.hardCap} calls) reached for this round. Report current results now or call pair_block if blocked.`)
+          }
+          if (workerCalls.size >= 64) workerCalls.delete(workerCalls.keys().next().value)
+          const nextCount = count + 1
+          workerCalls.set(budgetKey, nextCount)
+          if (nextCount === workerLimits.softNudge || nextCount === workerLimits.warnNudge) {
+            if (workerNudges.size >= 64) workerNudges.delete(workerNudges.keys().next().value)
+            workerNudges.set(event.id, nextCount)
+          }
+        }
         if (!mutations.has(event.tool)) return
         if (task.blocker) deny("Report the blocker to the Lead before continuing.")
         const files = event.tool === "patch" ? workerPatchFiles(event.input) : [editInput(event.input).file]
@@ -181,9 +199,32 @@ export default Plugin.define({
 
     await ctx.tool.hook("execute.after", async (event) => {
       const grant = fallbacks.get(event.id)
-      if (!grant) return
-      fallbacks.delete(event.id)
-      if (event.status === "completed") await pair.fallbackApplied(event.sessionID, grant.taskID, grant.attempts)
+      if (grant) {
+        fallbacks.delete(event.id)
+        if (event.status === "completed") await pair.fallbackApplied(event.sessionID, grant.taskID, grant.attempts)
+      }
+      const nudgeCount = workerNudges.get(event.id)
+      if (nudgeCount !== undefined) workerNudges.delete(event.id)
+      if (event.status !== "completed" || !event.result) return
+      if (event.agent === workerAgent) {
+        if (event.tool === "shell") event.result = capShellOutput(event.result)
+        else if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result)
+        if (nudgeCount !== undefined) {
+          event.result = appendResultNote(event.result,
+            `[Pair budget: ${nudgeCount}/${workerLimits.hardCap} tool calls used this round. Batch remaining edits with patch and run focused verification to finish.]`)
+        }
+        return
+      }
+      if (event.agent === reviewerAgent) {
+        if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result)
+        return
+      }
+      if (event.tool === "read") {
+        const ledger = await pair.state()
+        if (ledger[event.sessionID]?.enabled) {
+          event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result)
+        }
+      }
     })
 
     await ctx.permission.hook("evaluate", async (event) => {
@@ -211,10 +252,15 @@ export default Plugin.define({
       grants.delete(event.sessionID)
     })
 
+    await ctx.session.hook("compaction", (event) => {
+      seenReads.delete(event.sessionID)
+    })
+
     await ctx.tool.transform((editor) => {
       const files = { type: "array", items: string, maxItems: 24 }
       const checks = { type: "array", items: string, maxItems: 8 }
       const review = { type: "string", enum: ["lead", "auto", "independent"] }
+      const effort = { type: "string", enum: ["auto", "low", "medium", "high"] }
       const request_id = { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" }
       const task_key = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,47}$" }
       registerTool(editor, "pair_verdict", "Submit one independent verdict concisely (target <1200 chars, max 2500). Cite evidence and a reproducer for any defect.", object({
@@ -223,26 +269,26 @@ export default Plugin.define({
       registerTool(editor, "pair_block", "Stop automatic fixes when a scope, decision or environment issue needs the Lead.", object({
         reason: { type: "string", enum: ["scope", "decision", "environment"] },
       }), (input, tool) => pair.block(tool, input.reason))
-      registerTool(editor, "pair_run", "Implement, check, review and repair one contract. Default review is Lead review (lowest cost); set review=independent only for high-risk or large unfamiliar changes. Reuse request_id only for the identical request.", object({
-        request_id, task_key, files, inputs: files, objective: string, constraints: string, acceptance: string, checks, review,
+      registerTool(editor, "pair_run", "Implement, check, review and repair one contract. Default review is Lead review (lowest cost); set review=independent only for high-risk or large unfamiliar changes. Pass continue_from (prior task_id) to reuse a warm worker on sequential tasks touching the same files.", object({
+        request_id, task_key, files, inputs: files, objective: string, constraints: string, acceptance: string, checks, review, effort, continue_from: string,
       }, ["request_id", "task_key", "files", "objective", "constraints", "acceptance"]), (input, tool) => pair.run(input, tool))
-      registerTool(editor, "pair_quick_fix", "One known low-risk change on one file. Request auto_accept only for a trivial change; requires an operator-approved behavioral check. Check the returned status.", object({
-        task_key, file: string, spec: string, checks, request_id, auto_accept: { type: "boolean" },
+      registerTool(editor, "pair_quick_fix", "One known low-risk change on one file (uses lower effort when adaptiveEffort is enabled). Request auto_accept only for a trivial change with an operator-approved behavioral check.", object({
+        task_key, file: string, spec: string, checks, request_id, effort, auto_accept: { type: "boolean" },
       }, ["task_key", "file", "spec"]), (input, tool) => pair.quick(input, tool))
-      registerTool(editor, "pair_delegate", "Start an independent file-scoped worker asynchronously. Join using pair_wait.", object({
-        task_key, files, spec: string, request_id, inputs: files, checks, review,
+      registerTool(editor, "pair_delegate", "Start an independent file-scoped worker asynchronously. Join using pair_wait (use any=true to wake as soon as the first parallel worker finishes).", object({
+        task_key, files, spec: string, request_id, inputs: files, checks, review, effort, continue_from: string,
       }, ["task_key", "files", "spec"]), (input, tool) => pair.launch(input, tool, false))
       registerTool(editor, "pair_fix", "Send a narrower fix brief to the same worker only if fixesLeft > 0. For tiny tweaks in auto/economy mode, edit directly and use pair_accept(verify=true).", object({
-        task_id: string, spec: string, review,
+        task_id: string, spec: string, review, effort,
       }, ["task_id", "spec"]), (input, tool) => pair.launch(input, tool, true))
-      registerTool(editor, "pair_wait", "Join one task or all new tasks. Runs checks, bounded repairs, optional independent review, and returns diffs.",
-        object({ task_id: string }, []), (input, tool) => pair.join(input, tool))
+      registerTool(editor, "pair_wait", "Join one task, all new tasks, or the first finished task (any=true, keeps Lead prompt cache warm during parallel runs). Runs checks, bounded repairs, optional independent review, and returns diffs.",
+        object({ task_id: string, any: { type: "boolean" } }, []), (input, tool) => pair.join(input, tool))
       registerTool(editor, "pair_status", "Show slots and outstanding tasks. detail adds usage, metrics and history.",
         object({ detail: { type: "boolean" } }, []), (input, tool) => input.detail ? pair.status(tool.sessionID) : pair.compact(tool.sessionID))
       registerTool(editor, "pair_result", "Get a current receipt by task_id or request_id. detail expands the diff, inputs, timing and review evidence.",
         object({ task_id: string, request_id, detail: { type: "boolean" } }, []), (input, tool) => pair.result(tool.sessionID, input, tool))
-      registerTool(editor, "pair_verify", "Refresh stale checks and required review without automatic fixes. Supply original brief only if needed for legacy tasks.",
-        object({ task_id: string, brief: string }, ["task_id"]), (input, tool) => pair.finish(input, tool, true))
+      registerTool(editor, "pair_verify", "Refresh stale checks, or pass review='independent' to escalate a completed Lead-reviewed task to an independent DeepSeek reviewer on demand.",
+        object({ task_id: string, brief: string, review: { type: "string", enum: ["independent"] } }, ["task_id"]), (input, tool) => pair.finish(input, tool, true))
       registerTool(editor, "pair_accept", "Record Lead acceptance of a reviewed revision. Set verify=true to re-run configured checks and accept in one step after a direct Lead tweak.",
         object({ task_id: string, revision: string, evidence: string, verify: { type: "boolean" } }, ["task_id", "evidence"]), (input, tool) => pair.accept(tool.sessionID, tool.agent, input, false, tool))
       registerTool(editor, "pair_smart_fix", "Authorize one exact Lead edit in a worker's exhausted scope.", object({

@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { editInput, exactReplacement, fileKey, fileScope, isThirdPartyPath, leadFiles, leadPatchInput, modelRef, sameRoute, settings, workerPatchFiles } from "./policy.js"
+import { editInput, exactReplacement, fileKey, fileScope, isThirdPartyPath, leadFiles, leadPatchInput, modelRef, resolveWorkerRoute, sameRoute, settings, workerPatchFiles } from "./policy.js"
+import { appendResultNote, capShellOutput, dedupeReadResult } from "./shaping.js"
+import { extractOutline, symbolMap } from "./symbols.js"
 
 test("OpenCode's implicit default variant does not mask a real route change", () => {
   const model = { providerID: "test", id: "worker", enabled: true, capabilities: { tools: true }, variants: [{ id: "high" }] }
@@ -61,4 +63,66 @@ test("Lead claims cover all patch targets; Worker and exact fallback rules remai
   assert.deepEqual(leadFiles("patch", twoFiles), ["first.txt", "second.txt"])
   assert.deepEqual(workerPatchFiles(twoFiles), ["first.txt", "second.txt"])
   assert.deepEqual(leadPatchInput(twoFiles), {})
+})
+
+test("adaptive effort steps down on initial/quick runs, escalates on fix, and falls back safely", () => {
+  const fullModel = { providerID: "p", id: "flash", enabled: true, capabilities: { tools: true }, variants: [{ id: "low" }, { id: "medium" }, { id: "high" }] }
+  const highOnly = { providerID: "p", id: "strict", enabled: true, capabilities: { tools: true }, variants: [{ id: "high" }] }
+  const cfg = settings({ worker: "p/flash#high", adaptiveEffort: true })
+  assert.equal(resolveWorkerRoute(cfg, [fullModel], { fix: false }).variant, "medium")
+  assert.equal(resolveWorkerRoute(cfg, [fullModel], { fix: true }).variant, "high")
+  assert.equal(resolveWorkerRoute(cfg, [fullModel], { quick: true }).variant, "low")
+  assert.equal(resolveWorkerRoute(cfg, [fullModel], { effort: "high" }).variant, "high")
+  assert.equal(resolveWorkerRoute({ ...cfg, adaptiveEffort: false }, [fullModel], { fix: false }).variant, "high")
+  assert.equal(resolveWorkerRoute({ ...cfg, worker: "p/strict#high" }, [highOnly], { fix: false }).variant, "high")
+})
+
+test("shaping deduplicates unchanged reads, invalidates on file change or compaction, caps shell output, and preserves non-text results", () => {
+  const cache = new Map()
+  const big = "line\n".repeat(600)
+  const first = dedupeReadResult(cache, "s1", { path: "a.py" }, { content: [{ type: "text", text: big }] })
+  assert.equal(first.content[0].text, big)
+  const second = dedupeReadResult(cache, "s1", { path: "a.py" }, { content: [{ type: "text", text: big }] })
+  assert.match(second.content[0].text, /Unchanged since earlier read/)
+  // Modified content invalidates immediately
+  const modified = dedupeReadResult(cache, "s1", { path: "a.py" }, { content: [{ type: "text", text: big + "# edited\n" }] })
+  assert.equal(modified.content[0].text, big + "# edited\n")
+  // Compaction reset restores full reads
+  cache.delete("s1")
+  const afterCompact = dedupeReadResult(cache, "s1", { path: "a.py" }, { content: [{ type: "text", text: big + "# edited\n" }] })
+  assert.equal(afterCompact.content[0].text, big + "# edited\n")
+  // Non-text content passes through untouched
+  const img = { content: [{ type: "file", uri: "file:///a.png", mime: "image/png" }] }
+  assert.deepEqual(dedupeReadResult(cache, "s1", { path: "a.png" }, img), img)
+  // Shell capping preserves head and tail
+  const noisy = "HEAD_MARKER\n" + "x".repeat(6000) + "\nTAIL_TRACEBACK"
+  const capped = capShellOutput({ content: noisy })
+  assert.match(capped.content, /^HEAD_MARKER/)
+  assert.match(capped.content, /Pair truncated/)
+  assert.match(capped.content, /TAIL_TRACEBACK$/)
+  // Budget note appends cleanly
+  const noted = appendResultNote({ content: [{ type: "text", text: "ok" }] }, "[Pair budget]")
+  assert.equal(noted.content[0].text, "ok\n[Pair budget]")
+})
+
+test("symbolMap extracts signatures with line numbers for large source files", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "opencode-pair-symbols-"))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const largePy = [
+    "class Engine:",
+    "    def start(self, port: int) -> bool:",
+    "        return True",
+    ...Array.from({ length: 300 }, (_, i) => `# padding line ${i} ${"x".repeat(25)}`),
+    "def helper(name: str):",
+    "    return name",
+  ].join("\n")
+  writeFileSync(join(directory, "engine.py"), largePy, "utf8")
+  writeFileSync(join(directory, "tiny.py"), "def small(): pass\n", "utf8")
+  const map = await symbolMap(directory, ["engine.py", "tiny.py"])
+  assert.match(map, /engine\.py/)
+  assert.match(map, /L1: Engine/)
+  assert.match(map, /L2: start\(self, port: int\) -> bool/)
+  assert.match(map, /L304: helper\(name: str\)/)
+  assert.doesNotMatch(map, /tiny\.py/)
+  assert.match(extractOutline("app.js", "export async function run(x) {}\nclass Store {}\n"), /L1: run\(x\)/)
 })

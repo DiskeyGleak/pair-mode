@@ -23,6 +23,7 @@ export const Pair = Rpc.define({
         revision: integer,
         mode: { type: "string", enum: ["auto", "economy", "strict"] },
         defaultReview: { type: "string", enum: ["lead", "auto", "independent"] },
+        adaptiveEffort: boolean,
         lead: string,
         worker: string,
         reviewer: string,
