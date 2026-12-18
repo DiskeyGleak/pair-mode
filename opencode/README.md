@@ -24,11 +24,9 @@ In the terminal or when using the server without the Desktop contribution, set t
   "package": "C:/path/to/pair-mode/opencode",
   "options": {
     "lead": "openai/gpt-6.3-astra#high",
-    "worker": "deepseek/deepseek-flash#high",
-    "reviewer": "deepseek/deepseek-flash#medium",
-    "mode": "auto",
+    "worker": "deepseek/deepseek-flash#max",
+    "reviewer": "deepseek/deepseek-flash#max",
     "defaultReview": "lead",
-    "adaptiveEffort": true,
     "maxParallel": 3,
     "maxAttempts": 8,
     "maxFixes": 2,
@@ -39,13 +37,9 @@ In the terminal or when using the server without the Desktop contribution, set t
 }
 ```
 
-Desktop saves settings per location. Worker model and variant selectors save immediately. New tasks and reviewers use that selection without toggling Pair. A running attempt keeps its model; a later repair can switch effort on the same model. Changing provider or model requires a fresh task instead of continuing the old child. The composer distinguishes the next worker from actual task routes. Other settings use Save: limits apply to the next delegation, while Lead, notes and mode are pinned until reactivation. `leadNote` and `workerNote` accept up to 400 characters each. Use the composer pill or `/pair on` in a root session and `/pair off` to exit. On exit, the previous model is restored if available and the session is still on the pinned Lead route.
+Desktop saves settings per location (using the native Psychoscript `gui/plugin.toml` UI for OpenCode 2.6+). Worker model and variant selectors save immediately. New tasks and reviewers use that selection without toggling Pair. A running attempt keeps its model; a later repair can switch effort on the same model. Changing provider or model requires a fresh task instead of continuing the old child. The composer distinguishes the next worker from actual task routes. Other settings use Save: limits apply to the next delegation, while Lead, default review, and notes are pinned until reactivation. `leadNote` and `workerNote` accept up to 400 characters each. Use the composer pill or `/pair on` in a root session and `/pair off` to exit. On exit, the previous model is restored if available and the session is still on the pinned Lead route.
 
-- **Auto** (default): the Lead chooses direct work or delegation based on quality and completion time.
-- **Economy**: the Lead prefers delegating well-defined work, but implements changes directly when briefing, review and retries would cost more or when the Lead already has the necessary context.
-- **Strict**: the file-tool hook requires delegation for implementation, except for an exact `pair_smart_fix` grant after the fix budget is exhausted.
-
-Auto and Economy have no per-edit or per-prompt line or call quotas. The Lead can use native edits, writes and multi-file patches within the workspace. All targets, including move destinations, must be free of active claims. Worker concurrency and retry settings apply separately.
+The Lead delegates bulk implementation to Workers in parallel batches and can use native edits, writes, and multi-file patches within the workspace for small tweaks, post-worker touch-ups, and `.pair/context.md` updates. All targets, including move destinations, must be free of active claims. Worker concurrency and retry settings apply separately.
 
 The defaults are **GPT‑6.3 Astra High** and **DeepSeek‑V4.1‑Flash‑1214 High**. DeepSeek serves [1214 via the rolling `deepseek-flash` ID](https://api-docs.deepseek.com/news/news261214.md), not a dated route. The role prompts in `prompts.js` ask the Worker to diagnose the symptom, parallelize independent reads, reuse existing code and look for false positives. Task details stay in the task message for [context caching](https://api-docs.deepseek.com/guides/kv_cache/). OpenCode handles [thinking and tool-call history](https://api-docs.deepseek.com/guides/thinking_mode/). The optional [OpenAI context cap](https://opencode.ai/docs/providers#context-limits) is an OpenCode setting, independent of Pair.
 
@@ -76,21 +70,23 @@ Use OpenCode's **Plan** agent for planning. Switch to an implementation agent to
 
 ### Independent review, efficiency guardrails, and quick changes
 
-`defaultReview` defaults to `"lead"`: the Lead inspects the returned diff (up to 6,000 characters in compact receipts, 24,000 with `detail`), makes small direct tweaks in `auto`/`economy` mode when cheaper than another worker round-trip, and accepts via `pair_accept(task_id, revision, evidence)` or `pair_accept(task_id, evidence, verify=true)`. If a finished diff looks unexpectedly tricky, the Lead can escalate it on demand via `pair_verify(task_id, review="independent")`.
+`defaultReview` defaults to `"lead"`: the Lead inspects the returned diff (up to 6,000 characters in compact receipts, 24,000 with `detail`), makes small direct tweaks when cheaper than another worker round-trip, and accepts via `pair_accept(task_id, revision, evidence)` or `pair_accept(task_id, evidence, verify=true)`. If a finished diff looks unexpectedly tricky, the Lead can escalate it on demand via `pair_verify(task_id, review="independent")`.
 
 `review: "independent"` runs a read-only reviewer child (using `reviewer` route, or `worker` if blank) with the contract, check results, optional symbol map of large inputs, and either an inline diff (<= 4,000 characters) or compact line-range diffstat. Its tools are `read`, `glob`, `grep` (capped at 16 calls on initial review, 8 on follow-ups; third-party dirs like `.venv`/`node_modules`/`site-packages` excluded) and `pair_verdict` (report <= 2,500 chars). Follow-up repair rounds reuse the same reviewer session with only the incremental diff since the last review for KV-cache efficiency. `review: "auto"` triggers independent review only for large/broad changes (4+ code files, 150+ changed code lines, 80+ lines without behavioral checks, or unavailable baselines). Input-only changes re-run checks without discarding a passing peer verdict on unchanged output files. A manual Lead `pair_fix` after a passing peer review defaults to Lead verification unless `review: "independent"` is requested.
 
 **High-leverage milestone pipeline (minimizes Lead turns & context):**
-- **One-shot DAG batch (`pair_batch`):** Accepts 1–12 tasks with `after` dependencies in a single Lead turn. Runs independent tasks in parallel (automatically serializing overlapping files), chains dependent tasks onto warm workers when context is lean, runs checks and bounded repairs, auto-accepts passing tasks by default (`auto_accept: true`), skips dependents of failed tasks, and returns a compact milestone summary (tiny rows for accepted tasks, full diagnostics only for `needsAttention`).
-- **Shared worker orientation (`.pair/context.md`):** The Lead maintains a compact `.pair/context.md` (<= 3,000 chars) describing project purpose, module map, invariants, and test commands. Pair snapshots and injects it into every Worker and Reviewer system prompt so KV-cache is shared across workers without mutating active sessions.
-- **Batch acceptance & context guard:** `pair_accept` accepts either a single task or a `tasks` array in one call, and both `pair_batch` and `pair_accept` include a `contextHint` once all tasks settle and Lead context exceeds ~140K tokens.
+- **One-shot DAG batch (`pair_batch`):** Accepts 1–12 tasks with `after` dependencies in a single Lead turn. Runs independent tasks in parallel (automatically serializing overlapping files), chains dependent tasks onto warm workers when context is lean, runs checks and bounded repairs, skips dependents of failed/stale tasks, and returns a compact milestone summary. Smart auto-acceptance (`auto_accept: true` default) requires a non-empty diff, fresh (non-stale) files, and either a passing behavioral check (never `python-syntax` alone), a passing independent review, or a docs/config-only diff; everything else lands in `needsAttention`.
+- **Responsive waiting:** If you send a message while Lead is waiting inside `pair_batch`, `pair_run`, `pair_quick_fix`, or `pair_wait`, the tool yields immediately (`yieldedForUser: true`) so Lead can answer you right away while workers keep running in the background and automatically wake Lead when finished.
+- **Shared worker orientation (`.pair/context.md`):** The Lead maintains `.pair/context.md` describing project purpose, module map, invariants, and test commands (no artificial char cap). Pair snapshots and injects it into every Worker and Reviewer system prompt so KV-cache is shared across workers without mutating active sessions.
+- **Batch acceptance & 230K Lead auto-compaction:** `pair_accept` accepts either a single task or a `tasks` array in one call. Pair reads OpenCode's actual measured token count (`window.measured`) and automatically compacts the Lead session when idle once context reaches 230K tokens, preserving architectural decisions, stage, accepted work, and test results.
 
 **Worker & Lead efficiency features:**
-- **Adaptive effort (`adaptiveEffort: true`):** Initial tasks step down `#high`/`#max` to `#medium` when the model offers it (`pair_quick_fix` steps down to `#low`/`#medium`), and automatically escalate back to `#high` on repair rounds. Override per task with `effort: "low" | "medium" | "high"`.
+- **Auto-discovered Python behavioral tests (`python-tests`):** When `python` is configured, Pair automatically discovers sibling `test_<module>.py` / `tests/test_<module>.py` files and declared test files in `files`—even when `checks` is empty or only lists `python-syntax`.
+- **Per-task effort override:** Workers use your configured worker variant as-is (e.g. `#max`), with optional per-task override via `effort: "low" | "medium" | "high" | "max"`.
 - **Auto-compaction before repairs:** If a worker's active context exceeds ~120K tokens before a repair round, Pair runs `session.compact` first so fixes run in a lean context.
 - **Warm worker continuation:** Pass `continue_from: "<prior task_id>"` on `pair_run`/`pair_delegate` to reuse a finished, lean (<100K tokens) worker session on sequential tasks editing the same files, with automatic fallback to a fresh worker if ineligible.
 - **Parallel wake-on-first:** `pair_wait(any=true)` returns as soon as the first parallel worker finishes, keeping the Lead's prompt cache warm instead of blocking for 10+ minutes.
-- **Symbol maps, read deduplication, shell capping & call budgets:** Large input/target files (>8 KB) get a compact class/function line-number map in the brief; identical unchanged re-reads (>2 KB) return a 1-line reference stub (cleared automatically on compaction); verbose worker `shell` outputs (>4.5 KB) keep head+tail; workers receive batch-edit nudges at 25/40 calls and a 55-call per-round cap.
+- **Symbol maps, read deduplication & shell capping:** Large input/target files (>8 KB) get a compact class/function line-number map in the brief; identical unchanged re-reads (>2 KB) return a 1-line reference stub (cleared automatically on compaction); verbose worker `shell` outputs (>4.5 KB) keep head+tail.
 
 Diffs compare against the pre-task state (and the last reviewed snapshot for incremental reviews). Task briefs are persisted in the ledger so reviews survive plugin reloads; file baselines remain in memory (32 tasks, 512 KiB per snapshot) and fall back to direct file reads if evicted. Failed checks pass a bounded sanitized tail of stdout/stderr to the worker so it does not waste a turn re-running the check just to see the traceback.
 

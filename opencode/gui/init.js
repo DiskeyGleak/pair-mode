@@ -300,7 +300,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (settingsSaving || settingsLoading) return
     const source = workerOverride ? configuration : currentFields()
     if (!source) return
-    const { models, directory, mode: _legacyMode, ...payload } = source
+    const { models, directory, mode: _legacyMode, adaptiveEffort: _legacyEffort, ...payload } = source
     if (workerOverride) payload.worker = workerOverride
     const session = activeSession(settingsSession)
     settingsSaving = true
@@ -568,21 +568,6 @@ module.exports = plugin.defineWindow((ctx) => {
                   ],
                   disabled: busy,
                   onChange: (ev) => updateDraft("defaultReview", ev.value || "lead"),
-                }),
-              ),
-              ui.settingsRow(
-                { id: "adaptive-effort", title: t("adaptiveEffort") },
-                ui.select({
-                  w: 280,
-                  key: "adaptive-effort-select",
-                  label: t("adaptiveEffort"),
-                  value: String(fields.adaptiveEffort ?? true),
-                  options: [
-                    { value: "true", label: t("adaptiveOn") },
-                    { value: "false", label: t("adaptiveOff") },
-                  ],
-                  disabled: busy,
-                  onChange: (ev) => updateDraft("adaptiveEffort", ev.value === "true"),
                 }),
               ),
               ui.settingsRow(

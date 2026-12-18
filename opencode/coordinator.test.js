@@ -515,12 +515,12 @@ test("quick acceptance requires the project's exact check, an existing small dif
   assert.equal(larger.status, "review")
 })
 
-test("adaptive effort starts at medium, escalates to high on repair, and quick_fix uses low", async (t) => {
+test("worker keeps configured max variant by default and honors explicit per-task effort", async (t) => {
   const { pair, ctx, children, write, finish } = await fixture(t, {
     checks: { ok: [process.execPath, "-e", "process.exit(require('fs').readFileSync('answer.txt','utf8')==='42'?0:1)"] },
   })
-  ctx.model.list().find((m) => m.id === "worker").variants = [{ id: "low" }, { id: "medium" }, { id: "high" }]
-  await pair.save({ ...await pair.prefs(), worker: "p/worker#high", adaptiveEffort: true })
+  ctx.model.list().find((m) => m.id === "worker").variants = [{ id: "low" }, { id: "high" }, { id: "max" }]
+  await pair.save({ ...await pair.prefs(), worker: "p/worker#max" })
   const seenVariants = []
   let runs = 0
   ctx.session.wait = ({ sessionID }) => {
@@ -530,12 +530,11 @@ test("adaptive effort starts at medium, escalates to high on repair, and quick_f
   }
   const done = await pair.run({ ...request, checks: ["ok"] }, tool())
   assert.equal(done.fixes, 1)
-  assert.deepEqual(seenVariants, ["medium", "high"])
-  // pair_quick_fix drops to low when available
-  const quickSeen = []
-  ctx.session.wait = ({ sessionID }) => { quickSeen.push(children.get(sessionID).model.variant); write("42"); finish(sessionID) }
-  await pair.quick({ file: "answer.txt", task_key: "tiny", spec: "Quick edit" }, tool())
-  assert.deepEqual(quickSeen, ["low"])
+  assert.deepEqual(seenVariants, ["max", "max"])
+  const lowSeen = []
+  ctx.session.wait = ({ sessionID }) => { lowSeen.push(children.get(sessionID).model.variant); write("42"); finish(sessionID) }
+  await pair.quick({ file: "answer.txt", task_key: "tiny", spec: "Quick edit", effort: "low" }, tool())
+  assert.deepEqual(lowSeen, ["low"])
 })
 
 test("auto-compacts bloated worker context before repair and refreshes previousIdle", async (t) => {
@@ -656,9 +655,11 @@ test("pair_batch executes a dependency DAG in one call, serializes overlapping f
   ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "lean context" }] }]
   ctx.session.wait = ({ sessionID }) => {
     const lastPrompt = prompts.findLast((p) => p.sessionID === sessionID)
-    order.push(lastPrompt.text.match(/task ([a-z0-9-]+)|contract "([a-z0-9-]+)"/)?.[1] ?? lastPrompt.text.match(/contract "([a-z0-9-]+)"/)?.[1])
-    write("ok\n", "a.txt")
-    write("ok\n", "b.txt")
+    const name = lastPrompt.text.match(/task ([a-z0-9-]+)|contract "([a-z0-9-]+)"/)?.[1] ?? lastPrompt.text.match(/contract "([a-z0-9-]+)"/)?.[1]
+    order.push(name)
+    if (name === "first") write("ok\n", "a.txt")
+    else if (name === "independent") write("ok\n", "b.txt")
+    else if (name === "followup") write("ok v2\n", "a.txt")
     finish(sessionID)
   }
   const out = await pair.batch({
@@ -703,25 +704,28 @@ test("pair_batch rejects dependency cycles and skips downstream dependents when 
       { task_key: "unrelated", files: ["b.txt"], objective: "Succeeds", constraints: "C", acceptance: "OK", checks: ["ok"] },
     ],
   }, tool())
-  assert.equal(out.totals.accepted, 1)
-  assert.equal(out.totals.needsAttention, 1)
+  assert.equal(out.totals.accepted, 0)
+  assert.equal(out.totals.needsAttention, 2)
   assert.equal(out.totals.skipped, 1)
-  assert.equal(out.accepted[0].key, "unrelated")
-  assert.equal(out.needsAttention[0].key, "broken")
-  assert.match(out.needsAttention[0].failureOutput, /BOOM/)
+  assert.equal(out.needsAttention.find((t) => t.key === "unrelated").status, "review")
+  assert.match(out.needsAttention.find((t) => t.key === "unrelated").next, /no file changes/)
+  assert.equal(out.needsAttention.find((t) => t.key === "broken").key, "broken")
+  assert.match(out.needsAttention.find((t) => t.key === "broken").failureOutput, /BOOM/)
   assert.equal(out.skipped[0].key, "downstream")
   assert.match(out.skipped[0].reason, /broken/)
 })
 
-test("batch pair_accept accepts multiple tasks in one call and surfaces contextHint when Lead context is large", async (t) => {
+test("batch pair_accept surfaces contextHint at 230K measured tokens and maybeCompactLead auto-compacts when idle", async (t) => {
   const { pair, ctx, write } = await fixture(t)
   write("1", "a.txt")
   write("2", "b.txt")
   const a = await pair.run({ ...request, request_id: "ba", task_key: "ba", files: ["a.txt"], inputs: [] }, tool())
   const b = await pair.run({ ...request, request_id: "bb", task_key: "bb", files: ["b.txt"], inputs: [] }, tool())
+  let compacted = 0
+  ctx.session.compact = () => { compacted++ }
   ctx.session.context = ({ sessionID }) => sessionID === "sesA"
-    ? [{ type: "assistant", content: [{ type: "text", text: "x".repeat(600_000) }] }]
-    : []
+    ? { window: { measured: 235_000 } }
+    : { window: { measured: 10_000 } }
   const res = await pair.accept("sesA", "build", {
     evidence: "Reviewed both a.txt and b.txt outputs.",
     tasks: [
@@ -732,7 +736,9 @@ test("batch pair_accept accepts multiple tasks in one call and surfaces contextH
   assert.equal(res.accepted.length, 2)
   assert.equal(res.accepted[0].status, "accepted")
   assert.equal(res.accepted[1].status, "accepted")
-  assert.match(res.contextHint, /~150K tokens/)
+  assert.match(res.contextHint, /~235K tokens/)
+  assert.equal(await pair.maybeCompactLead("sesA"), true)
+  assert.equal(compacted, 1)
 })
 
 test("pair.prompts returns exact active system prompts for all three roles", async (t) => {
@@ -750,10 +756,11 @@ test("pair.prompts returns exact active system prompts for all three roles", asy
   assert.equal(preview.pinned, false)
 })
 
-test("shared .pair/context.md is loaded, capped at 3000 chars, snapshotted onto tasks, and exposed in pair.prompts", async (t) => {
+test("shared .pair/context.md is loaded in full without a 3000-char cap, snapshotted onto tasks, and exposed in pair.prompts", async (t) => {
   const { pair, directory } = await fixture(t)
   mkdirSync(join(directory, ".pair"), { recursive: true })
-  writeFileSync(join(directory, ".pair", "context.md"), "# Jarvis Context\n" + "A".repeat(4000), "utf8")
+  const content = "# Jarvis Context\n" + "A".repeat(4000)
+  writeFileSync(join(directory, ".pair", "context.md"), content, "utf8")
   const activePrompts = await pair.prompts("sesA")
   assert.equal(activePrompts.hasProjectContext, true)
   assert.match(activePrompts.prompts.worker, /Shared project context \(\.pair\/context\.md\):/)
@@ -762,7 +769,89 @@ test("shared .pair/context.md is loaded, capped at 3000 chars, snapshotted onto 
   const launched = await pair.launch(request, tool(), false)
   const ledger = await pair.state()
   const task = ledger.sesA.tasks.find((item) => item.id === launched.id)
-  assert.equal(task.projectContext.length, 3000)
+  assert.equal(task.projectContext.length, content.length)
+})
+
+test("pair_batch blocks auto-accept on empty diff, unverified/syntax-only code, stale replay, and overlapping auto_accept=false tasks", async (t) => {
+  const { pair, ctx, prompts, write, finish } = await fixture(t, {
+    checks: { ok: [process.execPath, "--version"] },
+  })
+
+  // 1. No-op worker + unverified code file must NOT auto-accept; docs-only change DOES auto-accept
+  ctx.session.wait = ({ sessionID }) => {
+    finish(sessionID)
+  }
+  const noop = await pair.batch({
+    batch_id: "guard1",
+    tasks: [
+      { task_key: "empty-diff", files: ["a.py"], objective: "Noop", constraints: "C", acceptance: "A", checks: ["ok"] },
+    ],
+  }, tool())
+  assert.equal(noop.totals.accepted, 0)
+  assert.equal(noop.totals.needsAttention, 1)
+  assert.match(noop.needsAttention[0].next, /no file changes/)
+
+  // 2. Unverified code file (no checks) -> needsAttention; docs-only (.md) -> auto-accepted
+  ctx.session.wait = ({ sessionID }) => {
+    const promptText = prompts.findLast((p) => p.sessionID === sessionID)?.text ?? ""
+    if (promptText.includes("code-unverified")) write("print(1)\n", "code.py")
+    if (promptText.includes("doc-only")) write("# Guide\n", "guide.md")
+    finish(sessionID)
+  }
+  const mixed = await pair.batch({
+    batch_id: "guard2",
+    tasks: [
+      { task_key: "code-unverified", files: ["code.py"], objective: "Code", constraints: "C", acceptance: "A" },
+      { task_key: "doc-only", files: ["guide.md"], objective: "Docs", constraints: "C", acceptance: "A" },
+    ],
+  }, tool())
+  assert.equal(mixed.totals.accepted, 1)
+  assert.equal(mixed.accepted[0].key, "doc-only")
+  assert.equal(mixed.totals.needsAttention, 1)
+  assert.equal(mixed.needsAttention[0].key, "code-unverified")
+  assert.match(mixed.needsAttention[0].next, /no behavioral check/)
+
+  // 3. Replaying an accepted task whose file was modified afterwards (stale) must block downstream dependents
+  write("v1\n", "base.md")
+  ctx.session.wait = ({ sessionID }) => {
+    write("v2\n", "base.md")
+    finish(sessionID)
+  }
+  const firstRun = await pair.batch({
+    batch_id: "stale1",
+    tasks: [
+      { task_key: "base", files: ["base.md"], objective: "Base", constraints: "C", acceptance: "A" },
+    ],
+  }, tool())
+  assert.equal(firstRun.totals.accepted, 1)
+  // Mutate base.md externally so the previously accepted revision is now stale
+  write("v3-external\n", "base.md")
+  const replayRun = await pair.batch({
+    batch_id: "stale1",
+    tasks: [
+      { task_key: "base", files: ["base.md"], objective: "Base", constraints: "C", acceptance: "A" },
+      { task_key: "dep", after: ["base"], files: ["dep.md"], objective: "Dep", constraints: "C", acceptance: "A" },
+    ],
+  }, tool())
+  assert.equal(replayRun.totals.skipped, 1)
+  assert.equal(replayRun.skipped[0].key, "dep")
+
+  // 4. auto_accept=false skips a sequential overlapping task instead of staling the prior unaccepted task
+  ctx.session.wait = ({ sessionID }) => {
+    write("step1\n", "shared.md")
+    finish(sessionID)
+  }
+  const manual = await pair.batch({
+    batch_id: "manual1",
+    auto_accept: false,
+    tasks: [
+      { task_key: "s1", files: ["shared.md"], objective: "Step 1", constraints: "C", acceptance: "A" },
+      { task_key: "s2", after: ["s1"], files: ["shared.md"], objective: "Step 2", constraints: "C", acceptance: "A" },
+    ],
+  }, tool())
+  assert.equal(manual.totals.skipped, 1)
+  assert.equal(manual.skipped[0].key, "s2")
+  assert.match(manual.skipped[0].reason, /unaccepted task "s1"/)
 })
 
 test("pair_batch yields immediately when user sends a message, continues in background, and notifies on completion", async (t) => {

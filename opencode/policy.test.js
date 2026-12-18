@@ -6,6 +6,7 @@ import test from "node:test"
 import { editInput, exactReplacement, fileKey, fileScope, isThirdPartyPath, leadFiles, leadPatchInput, modelRef, resolveWorkerRoute, sameRoute, settings, workerPatchFiles } from "./policy.js"
 import { appendResultNote, capShellOutput, dedupeReadResult } from "./shaping.js"
 import { extractOutline, symbolMap } from "./symbols.js"
+import { commands, contract, discoverPythonTests } from "./contract.js"
 
 test("OpenCode's implicit default variant does not mask a real route change", () => {
   const model = { providerID: "test", id: "worker", enabled: true, capabilities: { tools: true }, variants: [{ id: "high" }] }
@@ -65,16 +66,15 @@ test("Lead claims cover all patch targets; Worker and exact fallback rules remai
   assert.deepEqual(leadPatchInput(twoFiles), {})
 })
 
-test("adaptive effort steps down on initial/quick runs, escalates on fix, and falls back safely", () => {
-  const fullModel = { providerID: "p", id: "flash", enabled: true, capabilities: { tools: true }, variants: [{ id: "low" }, { id: "medium" }, { id: "high" }] }
-  const highOnly = { providerID: "p", id: "strict", enabled: true, capabilities: { tools: true }, variants: [{ id: "high" }] }
-  const cfg = settings({ worker: "p/flash#high", adaptiveEffort: true })
-  assert.equal(resolveWorkerRoute(cfg, [fullModel], { fix: false }).variant, "medium")
-  assert.equal(resolveWorkerRoute(cfg, [fullModel], { fix: true }).variant, "high")
-  assert.equal(resolveWorkerRoute(cfg, [fullModel], { quick: true }).variant, "low")
+test("worker route uses configured variant by default and honors explicit effort override including max", () => {
+  const fullModel = { providerID: "p", id: "flash", enabled: true, capabilities: { tools: true }, variants: [{ id: "low" }, { id: "high" }, { id: "max" }] }
+  const cfg = settings({ worker: "p/flash#max" })
+  assert.equal(resolveWorkerRoute(cfg, [fullModel]).variant, "max")
+  assert.equal(resolveWorkerRoute(cfg, [fullModel], { effort: "low" }).variant, "low")
   assert.equal(resolveWorkerRoute(cfg, [fullModel], { effort: "high" }).variant, "high")
-  assert.equal(resolveWorkerRoute({ ...cfg, adaptiveEffort: false }, [fullModel], { fix: false }).variant, "high")
-  assert.equal(resolveWorkerRoute({ ...cfg, worker: "p/strict#high" }, [highOnly], { fix: false }).variant, "high")
+  assert.equal(resolveWorkerRoute(cfg, [fullModel], { effort: "max" }).variant, "max")
+  // Unsupported effort falls back to configured route
+  assert.equal(resolveWorkerRoute(cfg, [fullModel], { effort: "medium" }).variant, "max")
 })
 
 test("shaping deduplicates unchanged reads, invalidates on file change or compaction, caps shell output, and preserves non-text results", () => {
@@ -134,4 +134,22 @@ test("symbolMap extracts signatures with line numbers for large source files", a
   const prioritized = extractOutline("big.py", manyHelpers)
   assert.match(prioritized, /PublicEngine/)
   assert.match(prioritized, /run\(self\)/)
+})
+
+test("python-tests auto-discovers sibling and declared test files even when checks only lists python-syntax", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "opencode-pair-pytests-"))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  writeFileSync(join(directory, "popup_commands.py"), "x = 1\n", "utf8")
+  writeFileSync(join(directory, "test_popup_commands.py"), "import unittest\n", "utf8")
+  assert.deepEqual(discoverPythonTests(directory, ["popup_commands.py"]), ["test_popup_commands.py"])
+  // Declared new test file not yet on disk is included when includePending=true
+  assert.deepEqual(discoverPythonTests(directory, ["new_mod.py", "test_new_mod.py"], { includePending: true }), ["test_new_mod.py"])
+
+  const catalog = commands({ python: "python" })
+  const planned = contract({
+    task_key: "cmds", files: ["popup_commands.py"],
+    objective: "Update commands", constraints: "Keep API", acceptance: "Tests pass",
+    checks: ["python-syntax"],
+  }, directory, catalog)
+  assert.deepEqual(planned.fields.checks, ["python-syntax", "python-tests"])
 })

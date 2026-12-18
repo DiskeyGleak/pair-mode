@@ -7,13 +7,11 @@ export const limits = {
   maxFixes: [0, 10, 2],
 }
 export const reviewLimits = { initial: 16, followup: 8 }
-export const workerLimits = { softNudge: 25, warnNudge: 40, hardCap: 55 }
 export const reviewVerdictMax = 2500
-export const compactThresholdChars = 480_000
-export const warmReuseMaxChars = 400_000
-export const leadContextWarnChars = 560_000
+export const workerCompactTokens = 120_000
+export const warmReuseMaxTokens = 100_000
+export const leadCompactTokens = 230_000
 export const projectContextRelPath = ".pair/context.md"
-export const projectContextMaxChars = 3000
 
 export const workerAgent = "pair-worker"
 export const reviewerAgent = "pair-reviewer"
@@ -30,9 +28,7 @@ export class PairError extends Error {}
 export function settings(input = {}) {
   const defaultReview = input.defaultReview ?? "lead"
   if (!["lead", "auto", "independent"].includes(defaultReview)) throw new PairError("Choose lead, auto or independent default review.")
-  const adaptiveEffort = input.adaptiveEffort ?? true
-  if (typeof adaptiveEffort !== "boolean") throw new PairError("adaptiveEffort must be a boolean.")
-  const result = { defaultReview, adaptiveEffort }
+  const result = { defaultReview }
   for (const role of ["lead", "worker"]) {
     const route = input[role] ?? (role === "lead" ? "openai/gpt-6.3-astra#high" : "deepseek/deepseek-flash#high")
     const note = input[`${role}Note`] ?? ""
@@ -89,23 +85,12 @@ export function modelRef(route, models, role) {
   return { providerID, id, ...(variant ? { variant } : {}) }
 }
 
-export function resolveWorkerRoute(config, models, { effort, quick = false, fix = false } = {}) {
+export function resolveWorkerRoute(config, models, { effort } = {}) {
   const base = modelRef(config.worker, models, "Worker")
+  if (!effort || effort === "auto") return base
   const model = models.find((item) => item.providerID === base.providerID && item.id === base.id && item.enabled && item.capabilities.tools)
   const variants = new Set((model?.variants ?? []).map((item) => item.id))
-  if (effort && effort !== "auto") {
-    if (variants.has(effort)) return { providerID: base.providerID, id: base.id, variant: effort }
-    return base
-  }
-  if (!config.adaptiveEffort || fix) return base
-  if (quick) {
-    if (variants.has("low")) return { providerID: base.providerID, id: base.id, variant: "low" }
-    if (variants.has("medium")) return { providerID: base.providerID, id: base.id, variant: "medium" }
-    return base
-  }
-  if (base.variant && ["high", "max", "xhigh"].includes(base.variant) && variants.has("medium")) {
-    return { providerID: base.providerID, id: base.id, variant: "medium" }
-  }
+  if (variants.has(effort)) return { providerID: base.providerID, id: base.id, variant: effort }
   return base
 }
 

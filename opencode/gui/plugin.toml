@@ -33,10 +33,3 @@ page = "pair-mode"
 title = "Default review"
 description = "Lead review, auto for large diffs, or independent review"
 keywords = "pair review lead auto independent"
-
-[[settings_search]]
-id = "adaptive-effort"
-page = "pair-mode"
-title = "Adaptive effort"
-description = "Start workers at medium effort and escalate on retry"
-keywords = "pair adaptive effort reasoning"

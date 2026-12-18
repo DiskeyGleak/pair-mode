@@ -4,11 +4,11 @@ import { claimed, coordinator, data, workerFor } from "./coordinator.js"
 import {
   active, brief, editInput, exactReplacement, fileKey, isThirdPartyPath, leadFiles, leadPatchInput, mutations, PairError,
   projectContextRelPath, reviewerAgent, reviewerInspectTools, reviewerTools, reviewLimits, reviewVerdictMax, sameRoute,
-  workerAgent, workerLimits, workerPatchFiles, workerTools,
+  workerAgent, workerPatchFiles, workerTools,
 } from "./policy.js"
 import { leadPrompt, reviewerPromptText, workerPrompt } from "./prompts.js"
 import { object, Pair, string } from "./rpc.js"
-import { appendResultNote, capShellOutput, dedupeReadResult } from "./shaping.js"
+import { capShellOutput, dedupeReadResult } from "./shaping.js"
 
 const pairTools = new Set(["pair_run", "pair_batch", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"])
 const delegation = new Set(["subagent", "task", "workflow"])
@@ -37,8 +37,6 @@ export default Plugin.define({
     const grants = new Map()
     const fallbacks = new Map()
     const reviewCalls = new Map()
-    const workerCalls = new Map()
-    const workerNudges = new Map()
     const seenReads = new Map()
 
     await ctx.agent.transform((editor) => {
@@ -144,20 +142,6 @@ export default Plugin.define({
         if (event.tool === "shell" && event.input?.background === true) {
           deny("Run Worker shell commands in the foreground so they finish before the task is handed back.")
         }
-        if (event.tool !== "pair_block") {
-          const budgetKey = `${task.id}:${task.attempts ?? 1}`
-          const count = workerCalls.get(budgetKey) ?? 0
-          if (count >= workerLimits.hardCap) {
-            deny(`Worker call budget (${workerLimits.hardCap} calls) reached for this round. Report current results now or call pair_block if blocked.`)
-          }
-          if (workerCalls.size >= 64) workerCalls.delete(workerCalls.keys().next().value)
-          const nextCount = count + 1
-          workerCalls.set(budgetKey, nextCount)
-          if (nextCount === workerLimits.softNudge || nextCount === workerLimits.warnNudge) {
-            if (workerNudges.size >= 64) workerNudges.delete(workerNudges.keys().next().value)
-            workerNudges.set(event.id, nextCount)
-          }
-        }
         if (!mutations.has(event.tool)) return
         if (task.blocker) deny("Report the blocker to the Lead before continuing.")
         const files = event.tool === "patch" ? workerPatchFiles(event.input) : [editInput(event.input).file]
@@ -212,16 +196,10 @@ export default Plugin.define({
         fallbacks.delete(event.id)
         if (event.status === "completed") await pair.fallbackApplied(event.sessionID, grant.taskID, grant.attempts)
       }
-      const nudgeCount = workerNudges.get(event.id)
-      if (nudgeCount !== undefined) workerNudges.delete(event.id)
       if (event.status !== "completed" || !event.result) return
       if (event.agent === workerAgent) {
         if (event.tool === "shell") event.result = capShellOutput(event.result)
         else if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result)
-        if (nudgeCount !== undefined) {
-          event.result = appendResultNote(event.result,
-            `[Pair budget: ${nudgeCount}/${workerLimits.hardCap} tool calls used this round. Batch remaining edits with patch and run focused verification to finish.]`)
-        }
         return
       }
       if (event.agent === reviewerAgent) {
@@ -261,15 +239,27 @@ export default Plugin.define({
       grants.delete(event.sessionID)
     })
 
-    await ctx.session.hook("compaction", (event) => {
+    await ctx.session.hook("compaction", async (event) => {
       seenReads.delete(event.sessionID)
+      const ledger = await pair.state()
+      if (ledger[event.sessionID]?.enabled && Array.isArray(event.system)) {
+        event.system.push({
+          type: "text",
+          text: "Pair Mode compaction: preserve architectural decisions, current milestone stage, accepted tasks, remaining open issues/blockers, verification/test results, and explicit user requirements.",
+        })
+      }
+    })
+
+    await ctx.session.hook("experimental.idle", async (event) => {
+      if (event.background?.length) return
+      await pair.maybeCompactLead(event.sessionID)
     })
 
     await ctx.tool.transform((editor) => {
       const files = { type: "array", items: string, maxItems: 24 }
       const checks = { type: "array", items: string, maxItems: 8 }
       const review = { type: "string", enum: ["lead", "auto", "independent"] }
-      const effort = { type: "string", enum: ["auto", "low", "medium", "high"] }
+      const effort = { type: "string", enum: ["auto", "low", "medium", "high", "max"] }
       const request_id = { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" }
       const task_key = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,47}$" }
       registerTool(editor, "pair_verdict", "Submit one independent verdict concisely (target <1200 chars, max 2500). Cite evidence and a reproducer for any defect.", object({
@@ -292,7 +282,7 @@ export default Plugin.define({
       registerTool(editor, "pair_run", "Implement, check, review and repair one contract. Default review is Lead review (lowest cost); set review=independent only for high-risk or large unfamiliar changes. Pass continue_from (prior task_id) to reuse a warm worker on sequential tasks touching the same files.", object({
         request_id, task_key, files, inputs: files, objective: string, constraints: string, acceptance: string, checks, review, effort, continue_from: string,
       }, ["request_id", "task_key", "files", "objective", "constraints", "acceptance"]), (input, tool) => pair.run(input, tool))
-      registerTool(editor, "pair_quick_fix", "One known low-risk change on one file (uses lower effort when adaptiveEffort is enabled). Request auto_accept only for a trivial change with an operator-approved behavioral check.", object({
+      registerTool(editor, "pair_quick_fix", "One known low-risk change on one file. Request auto_accept only for a trivial change with an operator-approved behavioral check.", object({
         task_key, file: string, spec: string, checks, request_id, effort, auto_accept: { type: "boolean" },
       }, ["task_key", "file", "spec"]), (input, tool) => pair.quick(input, tool))
       registerTool(editor, "pair_delegate", "Start an independent file-scoped worker asynchronously. Join using pair_wait (use any=true to wake as soon as the first parallel worker finishes).", object({

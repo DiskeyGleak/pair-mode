@@ -3,9 +3,9 @@ import { open } from "node:fs/promises"
 import { relative } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import {
-  active, brief, compactThresholdChars, fileKey, fileScope, leadContextWarnChars, modelRef, PairError,
-  projectContextMaxChars, projectContextRelPath, resolveWorkerRoute, reviewerAgent, reviewVerdictMax, sameRoute,
-  settings, warmReuseMaxChars, workerAgent,
+  active, brief, fileKey, fileScope, leadCompactTokens, modelRef, PairError,
+  projectContextRelPath, resolveWorkerRoute, reviewerAgent, reviewVerdictMax, sameRoute,
+  settings, warmReuseMaxTokens, workerAgent, workerCompactTokens,
 } from "./policy.js"
 import { checkVector, commands, contract, digest, revisions, runCheck } from "./contract.js"
 import { capture, captureReview, changes, forget, originalBrief, requiresReview, reviewDelta } from "./changes.js"
@@ -129,11 +129,11 @@ async function readProjectContext(directory) {
     const path = fileKey(directory, projectContextRelPath)
     handle = await open(path, "r")
     const { size } = await handle.stat()
-    if (!size || size > 64 * 1024) return ""
+    if (!size || size > 512 * 1024) return ""
     const buffer = Buffer.alloc(size)
     const { bytesRead } = await handle.read(buffer)
     if (bytesRead !== size || buffer.includes(0)) return ""
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer).trim().slice(0, projectContextMaxChars)
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer).trim()
   } catch {
     return ""
   } finally {
@@ -141,17 +141,38 @@ async function readProjectContext(directory) {
   }
 }
 
+const docOnlyExt = /\.(?:md|mdx|txt|rst|json|toml|ya?ml|ini|cfg|conf|env\.example|gitignore|gitattributes|editorconfig|csv)$/i
+function isDocOnlyChange(files) {
+  return files.length > 0 && files.every((item) => {
+    const name = typeof item === "string" ? item : item?.file
+    return typeof name === "string" && (docOnlyExt.test(name) || name === projectContextRelPath)
+  })
+}
+
+function hasActualChange(receipt) {
+  const files = receipt.changes?.files
+  if (!Array.isArray(files) || !files.length) return false
+  return files.some((f) => f.unavailable || f.created || f.deleted || (f.added ?? 0) > 0 || (f.removed ?? 0) > 0)
+}
+
+function hasBehavioralCheck(receipt) {
+  if (receipt.verification !== "verified") return false
+  const executed = (receipt.results ?? []).map((item) => item.name)
+  const names = executed.length ? executed : (receipt.checks ?? [])
+  return names.some((name) => name !== "python-syntax")
+}
+
 export function coordinator(ctx) {
   const project = Object.entries(ctx.options?.projects ?? {}).find(([path]) => sameDirectory(path, ctx.location.directory))?.[1]
   const catalog = commands({ ...ctx.options, ...project, checks: { ...ctx.options?.checks, ...project?.checks } })
-  const vector = (task, name) => checkVector(name, catalog, task.files)
+  const vector = (task, name, opts) => checkVector(name, catalog, task.files, task.directory, opts)
   const prefsKey = `settings-v1:${ctx.location.directory}`
   const state = async () => (await ctx.storage.get(ledgerKey)) ?? {}
   const prefs = async () => {
     const saved = await ctx.storage.get(prefsKey)
     if (!saved) return { ...settings(ctx.options), revision: 0 }
-    const { mode: _legacyMode, ...rest } = saved
-    return { defaultReview: "lead", adaptiveEffort: true, reviewer: "", ...rest }
+    const { mode: _legacyMode, adaptiveEffort: _legacyEffort, ...rest } = saved
+    return { defaultReview: "lead", reviewer: "", ...rest }
   }
   const userWaiters = new Map()
   const bgControllers = new Set()
@@ -244,13 +265,38 @@ export function coordinator(ctx) {
   const session = async (id) => data(await ctx.session.get({ sessionID: id }))
   const models = async () => data(await ctx.model.list({ types: ["chat"] }))
 
-  async function contextChars(sessionID) {
+  async function contextTokens(sessionID) {
     if (!ctx.session.context) return 0
     try {
-      const messages = data(await ctx.session.context({ sessionID }))
-      if (!Array.isArray(messages)) return 0
-      return JSON.stringify(messages).length
+      const info = data(await ctx.session.context({ sessionID }))
+      if (!info) return 0
+      if (typeof info?.window?.measured === "number" && info.window.measured > 0) return info.window.measured
+      if (typeof info?.estimatedTotal === "number" && info.estimatedTotal > 0) return info.estimatedTotal
+      if (info?.cache?.last) {
+        const last = (info.cache.last.input ?? 0) + (info.cache.last.cacheRead ?? 0) + (info.cache.last.cacheWrite ?? 0)
+        if (last > 0) return last
+      }
+      if (Array.isArray(info)) return Math.round(JSON.stringify(info).length / 4)
+      return 0
     } catch { return 0 }
+  }
+
+  const compactingLeads = new Set()
+  async function maybeCompactLead(sessionID) {
+    if (!ctx.session.compact || compactingLeads.has(sessionID)) return false
+    const root = (await state())[sessionID]
+    if (!root?.enabled || root.tasks.some(reserved)) return false
+    const tokens = await contextTokens(sessionID)
+    if (tokens < leadCompactTokens) return false
+    compactingLeads.add(sessionID)
+    try {
+      await ctx.session.compact({ sessionID })
+      return true
+    } catch {
+      return false
+    } finally {
+      compactingLeads.delete(sessionID)
+    }
   }
 
   async function rootSession(id) {
@@ -314,7 +360,6 @@ export function coordinator(ctx) {
       worker: config.worker,
       reviewer: config.reviewer || config.worker,
       defaultReview: (pinned ?? config).defaultReview ?? "lead",
-      adaptiveEffort: config.adaptiveEffort ?? true,
       settingsChanged: !!pinned && (routeName(pinned.lead) !== config.lead ||
         (pinned.defaultReview ?? "lead") !== (config.defaultReview ?? "lead") ||
         pinned.leadNote !== config.leadNote || pinned.workerNote !== config.workerNote),
@@ -498,12 +543,12 @@ export function coordinator(ctx) {
     const warmCandidate = !fix && input.continue_from
       ? selected.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && item.created && !item.superseded)
       : null
-    const [inventory, native, child, warmSession, warmChars, projectContext] = await Promise.all([
+    const [inventory, native, child, warmSession, warmTokens, projectContext] = await Promise.all([
       models(),
       rootSession(parentID),
       original ? session(sessionOf(original)) : null,
       warmCandidate ? session(sessionOf(warmCandidate)).catch(() => null) : null,
-      warmCandidate ? contextChars(sessionOf(warmCandidate)) : 0,
+      warmCandidate ? contextTokens(sessionOf(warmCandidate)) : 0,
       !fix ? readProjectContext(root.location.directory) : "",
     ])
     modelRef(routeName(selected.pinned.lead), inventory, "Lead")
@@ -552,7 +597,7 @@ export function coordinator(ctx) {
         sameDirectory(warmPrior.directory, native.location.directory) &&
         sameModel(warmPrior.route, workerRoute) &&
         warmPrior.note === record.pinned.workerNote &&
-        warmChars < warmReuseMaxChars &&
+        warmTokens < warmReuseMaxTokens &&
         !tasks.some((item) => reserved(item) && sessionOf(item) === warmSid))
 
       const id = `ses_pair${randomUUID().replaceAll("-", "")}`
@@ -652,8 +697,8 @@ export function coordinator(ctx) {
         await ctx.session.switchModel({ sessionID: sid, model: task.route })
         // Compact bloated workers before a repair round so fixes don't drag 250K+ tokens of trial-and-error history.
         if (compactIfLarge && !task.reviewOf && ctx.session.compact) {
-          const chars = await contextChars(sid)
-          if (chars >= compactThresholdChars) {
+          const tokens = await contextTokens(sid)
+          if (tokens >= workerCompactTokens) {
             try {
               await ctx.session.compact({ sessionID: sid, model: task.route })
               if (ctx.session.wait) await ctx.session.wait({ sessionID: sid }, { signal: tool.signal })
@@ -950,7 +995,7 @@ export function coordinator(ctx) {
   }
 
   function sameChecks(task) {
-    return !task.checks?.length || task.checkConfig === digest(task.checks.map((name) => vector(task, name)))
+    return !task.checks?.length || task.checkConfig === digest(task.checks.map((name) => vector(task, name, { includePending: true })))
   }
 
   function reviewable(ledger, id, input, native, agent) {
@@ -988,7 +1033,9 @@ export function coordinator(ctx) {
         const before = await revisions(task)
         const rawResults = []
         for (const name of task.checks ?? []) {
-          const check = await runCheck(ctx, tool, name, vector(task, name), task.directory)
+          const argv = vector(task, name)
+          if (!argv) continue
+          const check = await runCheck(ctx, tool, name, argv, task.directory)
           tool.signal.throwIfAborted()
           rawResults.push(check)
           if (check.code !== 0 || check.error) break
@@ -1206,10 +1253,10 @@ export function coordinator(ctx) {
   async function leadContextHint(rootID) {
     const root = (await state())[rootID]
     if (!root || root.tasks.some(reserved)) return undefined
-    const chars = await contextChars(rootID)
-    if (chars < leadContextWarnChars) return undefined
-    const approxK = Math.round(chars / 4000)
-    return `Lead context is ~${approxK}K tokens with all tasks settled. Consider /compact or a fresh session before the next milestone to preserve quota.`
+    const tokens = await contextTokens(rootID)
+    if (tokens < leadCompactTokens) return undefined
+    const approxK = Math.round(tokens / 1000)
+    return `Lead context is ~${approxK}K tokens (>= 230K). Pair will auto-compact when idle.`
   }
 
   async function batch(input, tool) {
@@ -1301,15 +1348,23 @@ export function coordinator(ctx) {
       } else {
         receipt = await finish({ task_id: taskID }, bgTool)
       }
-      let ok = receipt.status === "accepted"
+      // A previously accepted task whose files became stale must NOT count as ok.
+      let ok = receipt.status === "accepted" && receipt.verification !== "stale"
       let autoAccepted = false
       if (!ok && receipt.status === "review" && !receipt.blocker && receipt.verification !== "stale") {
         const checksOk = !receipt.checks.length || receipt.verification === "verified"
         const peerOk = !receipt.peer || receipt.peer === "pass"
-        if (checksOk && peerOk) {
-          if (autoAccept) {
-            const checkSummary = receipt.checks.length ? `passed ${receipt.checks.join(", ")}` : "unverified: no configured checks"
-            const peerSummary = receipt.peer === "pass" ? "; independent review passed" : ""
+        const changed = hasActualChange(receipt)
+        const behavioral = hasBehavioralCheck(receipt)
+        const docOnly = isDocOnlyChange(receipt.changes?.files ?? [])
+        const eligibleAutoAccept = changed && checksOk && peerOk &&
+          (behavioral || receipt.peer === "pass" || docOnly)
+        if (autoAccept) {
+          if (eligibleAutoAccept) {
+            const checkSummary = behavioral
+              ? `passed ${receipt.checks.join(", ")}`
+              : docOnly ? "docs/config-only diff" : "independent review passed"
+            const peerSummary = receipt.peer === "pass" && behavioral ? "; independent review passed" : ""
             const deltaSummary = receipt.changes?.files?.length
               ? receipt.changes.files.map((f) => f.unavailable ? f.file : `${f.file}(+${f.added}/-${f.removed})`).join(", ")
               : receipt.files.join(", ")
@@ -1321,7 +1376,18 @@ export function coordinator(ctx) {
             receipt.status = "accepted"
             receipt.automatic = true
             autoAccepted = true
+            ok = true
+          } else {
+            const reason = !changed
+              ? "worker produced no file changes"
+              : !checksOk
+                ? `checks ${receipt.verification}`
+                : !peerOk
+                  ? `independent review ${receipt.peer}`
+                  : "no behavioral check or independent review passed (syntax-only / unverified)"
+            receipt.next = `Not auto-accepted: ${reason}. Review diff, run behavioral checks or pair_verify, then pair_accept or pair_fix.`
           }
+        } else if (checksOk && peerOk && changed) {
           ok = true
         }
       }
@@ -1358,6 +1424,19 @@ export function coordinator(ctx) {
         // Check external active file claims so we don't collide with tasks outside the batch
         const extConflict = allTasks(latestLedger).some((item) => reserved(item) && conflicts(item, node.fields))
         if (extConflict) continue
+        // When auto_accept=false, do not mutate files of an already-finished unaccepted batch task
+        // (which would make that earlier task stale before the Lead can accept it).
+        if (!autoAccept) {
+          const unacceptedOverlap = [...resultsByKey.entries()].find(([doneKey, res]) => {
+            if (res?.receipt?.status !== "review") return false
+            const doneNode = nodes.get(doneKey)
+            return doneNode && conflicts(doneNode.fields, node.fields)
+          })
+          if (unacceptedOverlap) {
+            markSkipped(node.key, `Overlaps unaccepted task "${unacceptedOverlap[0]}" (auto_accept=false). Accept it first, then run ${node.key}.`)
+            continue
+          }
+        }
 
         // Warm-chain from the most recent completed dependency touching overlapping files
         const warmDep = [...node.after].reverse().find((dep) => {
@@ -1507,10 +1586,10 @@ export function coordinator(ctx) {
   }
 
   async function compact(id) {
-    const { enabled, lead, worker, reviewer, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged } = await status(id)
+    const { enabled, lead, worker, reviewer, defaultReview, pending, ready, slots, checks, settingsChanged } = await status(id)
     const tasks = (await state())[id]?.tasks ?? []
     const outstanding = tasks.filter((task) => !task.reviewOf && task.status !== "accepted")
-    return { enabled, lead, worker, reviewer, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged,
+    return { enabled, lead, worker, reviewer, defaultReview, pending, ready, slots, checks, settingsChanged,
       failed: outstanding.filter((task) => ["failed", "interrupted"].includes(task.status)).length,
       tasks: [...outstanding.filter(reserved), ...outstanding.filter((task) => !reserved(task)).slice(-10)]
         .map(({ id, key, status, blocker, peer }) => ({ id, key, status, blocker, peer: peer?.state })),
@@ -1609,6 +1688,6 @@ export function coordinator(ctx) {
   return {
     state, prefs, preferences, save, status, setEnabled, launch, wait, accept, fallbackApplied, rootSession,
     assertLead, run, quick, join, compact, result, verify, finish, verdict, cancelled, block, batch,
-    userQueued, dispose, prompts: promptSnapshot, checkNames: [...catalog.keys()],
+    userQueued, maybeCompactLead, dispose, prompts: promptSnapshot, checkNames: [...catalog.keys()],
   }
 }
