@@ -1,6 +1,6 @@
 id = "pair-mode"
 name = "Pair Mode"
-version = "0.3.0"
+version = "0.4.0"
 contract = "1.15"
 description = "Lead and worker orchestration settings, status pill, and system prompt viewer."
 entry = "init.js"
