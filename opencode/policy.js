@@ -28,13 +28,11 @@ const ignoredReviewDirs = new Set([".venv", "venv", "node_modules", "site-packag
 export class PairError extends Error {}
 
 export function settings(input = {}) {
-  const mode = input.mode ?? "auto"
-  if (!["auto", "economy", "strict"].includes(mode)) throw new PairError("Choose auto, economy or strict delegation.")
   const defaultReview = input.defaultReview ?? "lead"
   if (!["lead", "auto", "independent"].includes(defaultReview)) throw new PairError("Choose lead, auto or independent default review.")
   const adaptiveEffort = input.adaptiveEffort ?? true
   if (typeof adaptiveEffort !== "boolean") throw new PairError("adaptiveEffort must be a boolean.")
-  const result = { mode, defaultReview, adaptiveEffort }
+  const result = { defaultReview, adaptiveEffort }
   for (const role of ["lead", "worker"]) {
     const route = input[role] ?? (role === "lead" ? "openai/gpt-6.3-astra#high" : "deepseek/deepseek-flash#high")
     const note = input[`${role}Note`] ?? ""

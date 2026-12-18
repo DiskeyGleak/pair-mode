@@ -149,9 +149,97 @@ export function coordinator(ctx) {
   const state = async () => (await ctx.storage.get(ledgerKey)) ?? {}
   const prefs = async () => {
     const saved = await ctx.storage.get(prefsKey)
-    return saved
-      ? { mode: "auto", defaultReview: "lead", adaptiveEffort: true, reviewer: "", ...saved }
-      : { ...settings(ctx.options), revision: 0 }
+    if (!saved) return { ...settings(ctx.options), revision: 0 }
+    const { mode: _legacyMode, ...rest } = saved
+    return { defaultReview: "lead", adaptiveEffort: true, reviewer: "", ...rest }
+  }
+  const userWaiters = new Map()
+  const bgControllers = new Set()
+
+  function userQueued(event) {
+    if (!event?.sessionID || event.item?.type !== "user") return
+    const waiters = userWaiters.get(event.sessionID)
+    if (!waiters?.size) return
+    userWaiters.delete(event.sessionID)
+    for (const wake of waiters) wake()
+  }
+
+  function dispose() {
+    for (const ctrl of bgControllers) ctrl.abort()
+    bgControllers.clear()
+    userWaiters.clear()
+  }
+
+  async function notifyBackground(rootID, description, payload) {
+    if (!ctx.session.synthetic) return
+    try {
+      await ctx.session.synthetic({
+        sessionID: rootID,
+        text: `${description}\n${JSON.stringify(payload)}`,
+        description,
+        resume: true,
+      })
+    } catch {
+      // Session may have been closed or removed while background work finished.
+    }
+  }
+
+  async function awaitOrYield(rootID, toolSignal, bgController, workPromise, onYield, onBackgroundDone) {
+    let yielded = false
+    let wakeUser
+    const userPromise = new Promise((resolve) => {
+      wakeUser = () => {
+        yielded = true
+        resolve({ __yieldedForUser: true })
+      }
+    })
+    let set = userWaiters.get(rootID)
+    if (!set) {
+      set = new Set()
+      userWaiters.set(rootID, set)
+    }
+    set.add(wakeUser)
+
+    const onToolAbort = () => {
+      if (!yielded) bgController.abort()
+    }
+    toolSignal?.addEventListener?.("abort", onToolAbort, { once: true })
+
+    bgControllers.add(bgController)
+    const tracked = workPromise
+      .then((value) => {
+        bgControllers.delete(bgController)
+        if (yielded && !bgController.signal.aborted && onBackgroundDone) {
+          void onBackgroundDone(value, null)
+        }
+        return { __yieldedForUser: false, value }
+      })
+      .catch((error) => {
+        bgControllers.delete(bgController)
+        if (yielded) {
+          if (!bgController.signal.aborted && onBackgroundDone) {
+            void onBackgroundDone(null, error)
+          }
+          return { __yieldedForUser: true }
+        }
+        throw error
+      })
+
+    try {
+      const outcome = await Promise.race([tracked, userPromise])
+      if (outcome.__yieldedForUser) {
+        toolSignal?.removeEventListener?.("abort", onToolAbort)
+        return await onYield()
+      }
+      return outcome.value
+    } finally {
+      toolSignal?.removeEventListener?.("abort", onToolAbort)
+      const current = userWaiters.get(rootID)
+      if (current) {
+        current.delete(wakeUser)
+        if (!current.size) userWaiters.delete(rootID)
+      }
+    }
   }
   const session = async (id) => data(await ctx.session.get({ sessionID: id }))
   const models = async () => data(await ctx.model.list({ types: ["chat"] }))
@@ -182,7 +270,6 @@ export function coordinator(ctx) {
       lead: modelRef(config.lead, inventory, "Lead"),
       leadNote: config.leadNote,
       workerNote: config.workerNote,
-      mode: config.mode,
       defaultReview: config.defaultReview ?? "lead",
     }
   }
@@ -226,11 +313,10 @@ export function coordinator(ctx) {
       lead: pinned ? routeName(pinned.lead) : config.lead,
       worker: config.worker,
       reviewer: config.reviewer || config.worker,
-      mode: (pinned ?? config).mode ?? "auto",
       defaultReview: (pinned ?? config).defaultReview ?? "lead",
       adaptiveEffort: config.adaptiveEffort ?? true,
       settingsChanged: !!pinned && (routeName(pinned.lead) !== config.lead ||
-        (pinned.mode ?? "auto") !== config.mode || (pinned.defaultReview ?? "lead") !== (config.defaultReview ?? "lead") ||
+        (pinned.defaultReview ?? "lead") !== (config.defaultReview ?? "lead") ||
         pinned.leadNote !== config.leadNote || pinned.workerNote !== config.workerNote),
       tasks: [...current, ...history].map((task) => summary(task, tasks, config)),
       total: jobs.length, pending: current.length,
@@ -454,7 +540,7 @@ export function coordinator(ctx) {
       if (!left.attemptsLeft) {
         throw new PairError(`Attempt budget exhausted for ${key} (${config.maxAttempts}/${config.maxAttempts} including initial runs). Stop retrying and resolve with the Lead.`)
       }
-      if (existing && !left.fixesLeft) throw new PairError(`Fix budget exhausted for ${key}: ${existing.fixes}/${config.maxFixes} repair rounds used, including automatic fixes. Do not retry pair_fix. Inspect pair_result; use a scoped Lead correction (pair_smart_fix in Strict) and pair_verify, or report the blocker.`)
+      if (existing && !left.fixesLeft) throw new PairError(`Fix budget exhausted for ${key}: ${existing.fixes}/${config.maxFixes} repair rounds used, including automatic fixes. Do not retry pair_fix. Inspect pair_result; make a scoped Lead correction and pair_verify, or report the blocker.`)
 
       // Optional warm-worker continuation across sequential related tasks when context is still lean.
       const warmPrior = !existing && warmCandidate
@@ -831,7 +917,7 @@ export function coordinator(ctx) {
       ...(failureOutput ? { failureOutput: failureOutput.slice(-1500) } : {}),
     }
     if (receipt.fixesLeft === 0 && task.status === "review" && (receipt.peer === "changes" || receipt.verification === "failed")) {
-      receipt.next = "No repair rounds left. Do not call pair_fix. Lead: correct in scope (pair_smart_fix in Strict), then pair_verify or pair_accept(verify=true), or report the blocker."
+      receipt.next = "No repair rounds left. Do not call pair_fix. Lead: correct in scope, then pair_verify or pair_accept(verify=true), or report the blocker."
     }
     if (tool && !task.reviewOf && task.revision && !reserved(task) && sameDirectory(task.directory, native.location.directory)) {
       await allowRead(tool, task.paths)
@@ -1012,15 +1098,44 @@ export function coordinator(ctx) {
   async function run(input, tool) {
     const { id, replay } = await launch(input, tool, false)
     const target = { task_id: id }
-    if (replay) {
-      await wait(tool.sessionID, tool.signal, id)
-      return result(tool.sessionID, target, tool)
-    }
-    return finish(target, tool)
+    const bgController = new AbortController()
+    const bgTool = { ...tool, signal: bgController.signal }
+    const work = (async () => {
+      if (replay) {
+        await wait(tool.sessionID, bgController.signal, id)
+        return result(tool.sessionID, target, bgTool)
+      }
+      return finish(target, bgTool)
+    })()
+    return awaitOrYield(
+      tool.sessionID,
+      tool.signal,
+      bgController,
+      work,
+      async () => {
+        const { pending, ready, slots } = await status(tool.sessionID)
+        return {
+          yieldedForUser: true,
+          task_id: id,
+          pending,
+          ready,
+          slots,
+          note: "User sent a message while the worker continues in the background (not stopped). Answer the user now; Pair will wake you automatically when the worker finishes.",
+        }
+      },
+      async (receipt, error) => {
+        if (error) {
+          await notifyBackground(tool.sessionID, `Background pair_run failed (${id})`, { task_id: id, error: error.message })
+        } else {
+          await notifyBackground(tool.sessionID, `Background pair_run finished (${receipt.key ?? id}: ${receipt.status})`, receipt)
+        }
+      },
+    )
   }
 
   async function quick(input, tool) {
     const receipt = await run({ ...input, files: [input.file], _quick: true }, tool)
+    if (receipt?.yieldedForUser) return receipt
     const delta = receipt.changes
     const file = delta?.files?.[0]
     // Both the operator's per-file check and the Lead's explicit opt-in
@@ -1046,14 +1161,46 @@ export function coordinator(ctx) {
     const jobs = input.task_id ? [find(root, input)] : root.tasks.filter((task) =>
       !task.reviewOf && (active(task) || (task.startedAt && !task.delivered && task.status !== "accepted")))
     if (jobs.some((task) => task.reviewOf)) throw new PairError("Join the implementation task, not its reviewer.")
-    let targets = jobs
-    if (input.any === true && !input.task_id && jobs.length > 1) {
-      targets = await waitAny(tool.sessionID, tool.signal, jobs.map((job) => job.id))
+    if (!jobs.length) {
+      const { pending, ready, slots } = await status(tool.sessionID)
+      return { pending, ready, slots, tasks: [] }
     }
-    // Run workers and read-only reviews concurrently; verify() serializes project checks.
-    const tasks = await Promise.all(targets.map((job) => finish({ task_id: job.id }, tool)))
-    const { pending, ready, slots } = await status(tool.sessionID)
-    return { pending, ready, slots, tasks }
+    const bgController = new AbortController()
+    const bgTool = { ...tool, signal: bgController.signal }
+    const work = (async () => {
+      let targets = jobs
+      if (input.any === true && !input.task_id && jobs.length > 1) {
+        targets = await waitAny(tool.sessionID, bgController.signal, jobs.map((job) => job.id))
+      }
+      // Run workers and read-only reviews concurrently; verify() serializes project checks.
+      const tasks = await Promise.all(targets.map((job) => finish({ task_id: job.id }, bgTool)))
+      const { pending, ready, slots } = await status(tool.sessionID)
+      return { pending, ready, slots, tasks }
+    })()
+    return awaitOrYield(
+      tool.sessionID,
+      tool.signal,
+      bgController,
+      work,
+      async () => {
+        const { pending, ready, slots } = await status(tool.sessionID)
+        return {
+          yieldedForUser: true,
+          pending,
+          ready,
+          slots,
+          running: jobs.map((job) => job.key),
+          note: "User sent a message while workers continue in the background (not stopped). Answer the user now; Pair will wake you automatically when they finish.",
+        }
+      },
+      async (summaryRes, error) => {
+        if (error) {
+          await notifyBackground(tool.sessionID, "Background pair_wait failed", { error: error.message })
+        } else {
+          await notifyBackground(tool.sessionID, `Background Pair workers finished (${summaryRes.tasks.length} task(s))`, summaryRes)
+        }
+      },
+    )
   }
 
   async function leadContextHint(rootID) {
@@ -1143,13 +1290,16 @@ export function coordinator(ctx) {
       skipReasonByKey.set(key, reason)
     }
 
+    const bgController = new AbortController()
+    const bgTool = { ...tool, signal: bgController.signal }
+
     const executeNode = async (node, taskID, replay) => {
       let receipt
       if (replay) {
-        await wait(rootID, tool.signal, taskID)
-        receipt = await result(rootID, { task_id: taskID }, tool)
+        await wait(rootID, bgController.signal, taskID)
+        receipt = await result(rootID, { task_id: taskID }, bgTool)
       } else {
-        receipt = await finish({ task_id: taskID }, tool)
+        receipt = await finish({ task_id: taskID }, bgTool)
       }
       let ok = receipt.status === "accepted"
       let autoAccepted = false
@@ -1178,8 +1328,9 @@ export function coordinator(ctx) {
       return { key: node.key, receipt, ok, autoAccepted }
     }
 
+    const runBatch = async () => {
     while (true) {
-      tool.signal.throwIfAborted()
+      bgController.signal.throwIfAborted()
       // Cascade skips for failed dependencies (or stop_on_failure).
       let cascaded = true
       while (cascaded) {
@@ -1218,19 +1369,19 @@ export function coordinator(ctx) {
           ...(warmDep && !node.input.continue_from ? { continue_from: taskIdByKey.get(warmDep) } : {}),
         }
         try {
-          const launched = await launch(launchInput, tool, false)
+          const launched = await launch(launchInput, bgTool, false)
           statusByKey.set(node.key, "running")
           taskIdByKey.set(node.key, launched.id)
           runningFields.set(node.key, node.fields)
           freeSlots--
           const promise = executeNode(node, launched.id, launched.replay)
             .catch((error) => {
-              if (tool.signal.aborted) throw error
+              if (bgController.signal.aborted) throw error
               return { key: node.key, error: error.message, ok: false, autoAccepted: false }
             })
           inFlight.set(node.key, promise)
         } catch (error) {
-          if (tool.signal.aborted) throw error
+          if (bgController.signal.aborted) throw error
           statusByKey.set(node.key, "failed")
           anyFailed = true
           resultsByKey.set(node.key, { key: node.key, status: "failed", error: error.message })
@@ -1324,13 +1475,42 @@ export function coordinator(ctx) {
       ...(skipped.length ? { skipped } : {}),
       ...(contextHint ? { contextHint } : {}),
     }
+    }
+
+    return awaitOrYield(
+      rootID,
+      tool.signal,
+      bgController,
+      runBatch(),
+      async () => ({
+        yieldedForUser: true,
+        ...(batchID ? { batch_id: batchID } : {}),
+        running: [...statusByKey.entries()].filter(([, s]) => s === "running").map(([k]) => k),
+        completed: [...statusByKey.entries()].filter(([, s]) => s === "done").map(([k]) => k),
+        failed: [...statusByKey.entries()].filter(([, s]) => s === "failed").map(([k]) => k),
+        pending: [...statusByKey.entries()].filter(([, s]) => s === "pending").map(([k]) => k),
+        note: "User sent a message while pair_batch continues in the background (workers were not stopped). Answer the user now; Pair will wake you automatically when the batch finishes.",
+      }),
+      async (batchSummary, error) => {
+        if (error) {
+          await notifyBackground(rootID, `Background pair_batch failed${batchID ? ` (${batchID})` : ""}`, { error: error.message })
+        } else {
+          const s = batchSummary.totals
+          await notifyBackground(
+            rootID,
+            `Background pair_batch finished (${s.accepted}/${s.total} accepted${s.needsAttention ? `, ${s.needsAttention} need attention` : ""})`,
+            batchSummary,
+          )
+        }
+      },
+    )
   }
 
   async function compact(id) {
-    const { enabled, lead, worker, reviewer, mode, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged } = await status(id)
+    const { enabled, lead, worker, reviewer, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged } = await status(id)
     const tasks = (await state())[id]?.tasks ?? []
     const outstanding = tasks.filter((task) => !task.reviewOf && task.status !== "accepted")
-    return { enabled, lead, worker, reviewer, mode, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged,
+    return { enabled, lead, worker, reviewer, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged,
       failed: outstanding.filter((task) => ["failed", "interrupted"].includes(task.status)).length,
       tasks: [...outstanding.filter(reserved), ...outstanding.filter((task) => !reserved(task)).slice(-10)]
         .map(({ id, key, status, blocker, peer }) => ({ id, key, status, blocker, peer: peer?.state })),
@@ -1409,19 +1589,17 @@ export function coordinator(ctx) {
     const [config, ledger, projectContext] = await Promise.all([prefs(), state(), readProjectContext(ctx.location.directory)])
     const root = sessionID ? ledger[sessionID] : undefined
     const pinned = root?.enabled ? root.pinned : undefined
-    const mode = (pinned ?? config).mode ?? "auto"
     const defaultReview = (pinned ?? config).defaultReview ?? "lead"
     const leadNote = pinned ? pinned.leadNote : config.leadNote
     const workerNote = pinned ? pinned.workerNote : config.workerNote
     const checks = [...catalog.keys()]
     return {
       pinned: !!pinned,
-      mode,
       defaultReview,
       checks,
       hasProjectContext: !!projectContext,
       prompts: {
-        lead: leadPrompt(leadNote, checks, mode, defaultReview),
+        lead: leadPrompt(leadNote, checks, defaultReview),
         worker: workerPrompt(workerNote, projectContext),
         reviewer: reviewerPromptText(projectContext),
       },
@@ -1431,6 +1609,6 @@ export function coordinator(ctx) {
   return {
     state, prefs, preferences, save, status, setEnabled, launch, wait, accept, fallbackApplied, rootSession,
     assertLead, run, quick, join, compact, result, verify, finish, verdict, cancelled, block, batch,
-    prompts: promptSnapshot, checkNames: [...catalog.keys()],
+    userQueued, dispose, prompts: promptSnapshot, checkNames: [...catalog.keys()],
   }
 }

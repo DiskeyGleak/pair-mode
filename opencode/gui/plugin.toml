@@ -28,13 +28,6 @@ description = "Optional separate model for independent review"
 keywords = "pair reviewer model"
 
 [[settings_search]]
-id = "mode"
-page = "pair-mode"
-title = "Delegation mode"
-description = "Auto, economy, or strict delegation mode"
-keywords = "pair delegation mode auto economy strict"
-
-[[settings_search]]
 id = "default-review"
 page = "pair-mode"
 title = "Default review"

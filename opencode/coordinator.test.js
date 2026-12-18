@@ -24,6 +24,7 @@ async function fixture(t, options = {}) {
   const store = new Map()
   const children = new Map()
   const prompts = []
+  const synthetics = []
   const permissions = []
   const models = ["lead", "worker", "other"].map((id) => ({
     id, providerID: "p", enabled: true, capabilities: { tools: true }, variants: [],
@@ -58,12 +59,16 @@ async function fixture(t, options = {}) {
         children.get(input.sessionID).time.busy = ++time
         return { id: input.id }
       },
+      synthetic: (input) => {
+        synthetics.push(input)
+        return {}
+      },
       wait: ({ sessionID }) => finish(sessionID),
     },
   }
   const pair = coordinator(ctx)
   await Promise.all(["sesA", "sesB"].map((id) => pair.setEnabled(id, true)))
-  return { ctx, pair, write, children, finish, permissions, prompts, directory }
+  return { ctx, pair, write, children, finish, permissions, prompts, synthetics, directory }
 }
 
 test("queue admission retains claims until execution or cancellation of that exact message", async (t) => {
@@ -258,14 +263,14 @@ test("worker blockers prevent automatic retries and cannot be cleared by accepti
   await assert.rejects(pair.accept("sesA", "build", { task_id: done.id, revision: done.revision, evidence }), /blocker/)
 })
 
-test("delegation policy is pinned until reactivation and Plan cannot start work", async (t) => {
+test("review policy is pinned until reactivation and Plan cannot start work", async (t) => {
   const { pair, prompts } = await fixture(t)
-  await pair.save({ ...await pair.prefs(), mode: "strict" })
+  await pair.save({ ...await pair.prefs(), defaultReview: "independent" })
   const current = await pair.status("sesA")
-  assert.equal(current.mode, "auto")
+  assert.equal(current.defaultReview, "lead")
   assert.equal(current.settingsChanged, true)
   await pair.setEnabled("sesA", false)
-  assert.equal((await pair.setEnabled("sesA", true)).mode, "strict")
+  assert.equal((await pair.setEnabled("sesA", true)).defaultReview, "independent")
   await assert.rejects(pair.run(request, { ...tool(), agent: "plan" }), /Plan/)
   assert.equal(prompts.length, 0)
 })
@@ -758,4 +763,70 @@ test("shared .pair/context.md is loaded, capped at 3000 chars, snapshotted onto 
   const ledger = await pair.state()
   const task = ledger.sesA.tasks.find((item) => item.id === launched.id)
   assert.equal(task.projectContext.length, 3000)
+})
+
+test("pair_batch yields immediately when user sends a message, continues in background, and notifies on completion", async (t) => {
+  const { ctx, pair, prompts, synthetics, finish, write } = await fixture(t)
+  const resolvers = new Map()
+  ctx.session.wait = ({ sessionID }) => new Promise((resolve) => {
+    resolvers.set(sessionID, () => { finish(sessionID); resolve() })
+  })
+
+  const batchPromise = pair.batch({
+    batch_id: "bg1",
+    tasks: [
+      { task_key: "t1", files: ["a.txt"], inputs: [], objective: "Write A", constraints: "Plain", acceptance: "A" },
+      { task_key: "t2", files: ["b.txt"], inputs: [], objective: "Write B", constraints: "Plain", acceptance: "B", after: ["t1"] },
+    ],
+  }, tool())
+
+  while (prompts.length < 1) await new Promise((r) => setTimeout(r, 10))
+  pair.userQueued({ sessionID: "sesA", item: { type: "user", payload: { text: "Quick question" } } })
+
+  const yielded = await batchPromise
+  assert.equal(yielded.yieldedForUser, true)
+  assert.deepEqual(yielded.running, ["t1"])
+  assert.deepEqual(yielded.pending, ["t2"])
+
+  // Background batch keeps running: finish t1 -> t2 launches -> finish t2 -> synthetic notice sent
+  write("A", "a.txt")
+  while (!resolvers.has(prompts[0].sessionID)) await new Promise((r) => setTimeout(r, 10))
+  resolvers.get(prompts[0].sessionID)()
+  while (prompts.length < 2) await new Promise((r) => setTimeout(r, 10))
+  write("B", "b.txt")
+  while (!resolvers.has(prompts[1].sessionID)) await new Promise((r) => setTimeout(r, 10))
+  resolvers.get(prompts[1].sessionID)()
+  while (synthetics.length < 1) await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(synthetics[0].sessionID, "sesA")
+  assert.equal(synthetics[0].resume, true)
+  assert.match(synthetics[0].description, /2\/2 accepted/)
+  pair.dispose()
+})
+
+test("pair_wait yields immediately when user sends a message and wakes Lead when worker finishes", async (t) => {
+  const { ctx, pair, prompts, synthetics, finish, write } = await fixture(t)
+  const resolvers = new Map()
+  ctx.session.wait = ({ sessionID }) => new Promise((resolve) => {
+    resolvers.set(sessionID, () => { finish(sessionID); resolve() })
+  })
+
+  await pair.launch({ ...request, request_id: "w1", task_key: "w1", files: ["a.txt"], inputs: [] }, tool(), false)
+  const waitPromise = pair.join({}, tool())
+
+  while (!resolvers.has(prompts[0].sessionID)) await new Promise((r) => setTimeout(r, 10))
+  pair.userQueued({ sessionID: "sesA", item: { type: "user", payload: { text: "Hold on" } } })
+
+  const yielded = await waitPromise
+  assert.equal(yielded.yieldedForUser, true)
+  assert.deepEqual(yielded.running, ["w1"])
+
+  write("done", "a.txt")
+  resolvers.get(prompts[0].sessionID)()
+  while (synthetics.length < 1) await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(synthetics[0].sessionID, "sesA")
+  assert.equal(synthetics[0].resume, true)
+  assert.match(synthetics[0].description, /1 task/)
+  pair.dispose()
 })

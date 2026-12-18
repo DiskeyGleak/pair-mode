@@ -92,8 +92,7 @@ export default Plugin.define({
         return
       }
       for (const name of mutations) {
-        if (!root.enabled || !["edit", "patch", "write"].includes(name) ||
-          (root.pinned.mode === "strict" && name === "write")) delete event.tools[name]
+        if (!root.enabled || !["edit", "patch", "write"].includes(name)) delete event.tools[name]
       }
       if (root.enabled && !sameRoute(event.model, root.pinned.lead)) {
         throw new PairError(`The resolved Lead route (${event.model.providerID}/${event.model.id}${event.model.variant ? `#${event.model.variant}` : ""}) differs from the pinned route. Restore it or turn Pair Mode off.`)
@@ -107,7 +106,7 @@ export default Plugin.define({
         type: "text",
         // Keep the Lead system prompt static across turns so prompt KV-cache hits survive
         // worker launches, joins, and limit changes.
-        text: root.enabled ? leadPrompt(root.pinned.leadNote, pair.checkNames, root.pinned.mode, root.pinned.defaultReview ?? "lead")
+        text: root.enabled ? leadPrompt(root.pinned.leadNote, pair.checkNames, root.pinned.defaultReview ?? "lead")
           : "Pair Mode is off. Existing workers may finish; do not delegate or edit their files. Report the outstanding work.",
       })
     })
@@ -205,7 +204,6 @@ export default Plugin.define({
         catch { return null }
       })()
       if (contextDoc && files.every((file) => file === contextDoc)) return
-      if (record.pinned.mode === "strict") deny("Strict Pair Mode requires delegation or an exact pair_smart_fix grant.")
     })
 
     await ctx.tool.hook("execute.after", async (event) => {
@@ -300,7 +298,7 @@ export default Plugin.define({
       registerTool(editor, "pair_delegate", "Start an independent file-scoped worker asynchronously. Join using pair_wait (use any=true to wake as soon as the first parallel worker finishes).", object({
         task_key, files, spec: string, request_id, inputs: files, checks, review, effort, continue_from: string,
       }, ["task_key", "files", "spec"]), (input, tool) => pair.launch(input, tool, false))
-      registerTool(editor, "pair_fix", "Send a narrower fix brief to the same worker only if fixesLeft > 0. For tiny tweaks in auto/economy mode, edit directly and use pair_accept(verify=true).", object({
+      registerTool(editor, "pair_fix", "Send a narrower fix brief to the same worker only if fixesLeft > 0. For tiny tweaks, edit directly and use pair_accept(verify=true).", object({
         task_id: string, spec: string, review, effort,
       }, ["task_id", "spec"]), (input, tool) => pair.launch(input, tool, true))
       registerTool(editor, "pair_wait", "Join one task, all new tasks, or the first finished task (any=true, keeps Lead prompt cache warm during parallel runs). Runs checks, bounded repairs, optional independent review, and returns diffs.",
@@ -353,7 +351,7 @@ export default Plugin.define({
               const roles = ["lead", "worker", "reviewer"]
               if (role && !roles.includes(role)) throw new PairError("Usage: /pair prompts [lead|worker|reviewer]")
               const info = await pair.prompts(sessionID)
-              const header = `Pair Mode system prompts (${info.pinned ? "active pinned session" : "saved settings"} · mode=${info.mode} · defaultReview=${info.defaultReview})`
+              const header = `Pair Mode system prompts (${info.pinned ? "active pinned session" : "saved settings"} · defaultReview=${info.defaultReview})`
               const selected = role ? [role] : roles
               const sections = selected.map((name) => `### ${name[0].toUpperCase()}${name.slice(1)} (${info.prompts[name].length} chars)\n\`\`\`text\n${info.prompts[name]}\n\`\`\``)
               return `${header}\n\n${sections.join("\n\n")}`
@@ -394,12 +392,16 @@ export default Plugin.define({
     const controller = new AbortController()
     const { signal } = controller
     void (async () => {
-      for await (const event of ctx.event.subscribe({ types: ["session.inbox.cancelled"], signal })) {
-        await pair.cancelled(event.data)
+      for await (const event of ctx.event.subscribe({ types: ["session.inbox.cancelled", "session.inbox.enqueued"], signal })) {
+        if (event.type === "session.inbox.enqueued") pair.userQueued(event.data)
+        else await pair.cancelled(event.data)
       }
     })().catch((error) => {
-      if (!signal.aborted) console.error("Pair cancellation subscription stopped:", error.message)
+      if (!signal.aborted) console.error("Pair inbox subscription stopped:", error.message)
     })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      pair.dispose()
+    }
   },
 })

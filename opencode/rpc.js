@@ -22,7 +22,6 @@ export const Pair = Rpc.define({
     save: {
       input: object({
         revision: integer,
-        mode: { type: "string", enum: ["auto", "economy", "strict"] },
         defaultReview: { type: "string", enum: ["lead", "auto", "independent"] },
         adaptiveEffort: boolean,
         lead: string,
@@ -33,7 +32,7 @@ export const Pair = Rpc.define({
         maxParallel: integer,
         maxAttempts: integer,
         maxFixes: integer,
-      }, ["revision", "mode", "lead", "worker", "leadNote", "workerNote", "maxParallel", "maxAttempts", "maxFixes"]),
+      }, ["revision", "lead", "worker", "leadNote", "workerNote", "maxParallel", "maxAttempts", "maxFixes"]),
       output,
       errors,
     },

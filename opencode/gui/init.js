@@ -300,7 +300,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (settingsSaving || settingsLoading) return
     const source = workerOverride ? configuration : currentFields()
     if (!source) return
-    const { models, directory, ...payload } = source
+    const { models, directory, mode: _legacyMode, ...payload } = source
     if (workerOverride) payload.worker = workerOverride
     const session = activeSession(settingsSession)
     settingsSaving = true
@@ -555,18 +555,6 @@ module.exports = plugin.defineWindow((ctx) => {
             renderReviewerSection(fields, catalog, busy),
             ui.settingsList({ title: t("limits") }, [
               ui.settingsRow(
-                { id: "mode", title: t("mode") },
-                ui.select({
-                  w: 280,
-                  key: "mode-select",
-                  label: t("mode"),
-                  value: fields.mode ?? "auto",
-                  options: ["auto", "economy", "strict"].map((value) => ({ value, label: t(value) })),
-                  disabled: busy,
-                  onChange: (ev) => updateDraft("mode", ev.value || "auto"),
-                }),
-              ),
-              ui.settingsRow(
                 { id: "default-review", title: t("defaultReview") },
                 ui.select({
                   w: 280,
@@ -743,7 +731,6 @@ module.exports = plugin.defineWindow((ctx) => {
         { id: "settings", label: t("configure"), run: openSettings },
         { id: "prompts", label: t("systemPrompts"), run: () => openPrompts(session) },
         { id: "refresh", label: t("reload"), run: () => void refreshStatus(true) },
-        { id: "mode", label: t("mode"), detail: t(view.mode ?? "auto") },
         { id: "lead", label: t("lead"), detail: view.lead || t("unset") },
         { id: "worker", label: t("nextWorker"), detail: view.worker || t("unset") },
       ]
