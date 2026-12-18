@@ -41,6 +41,7 @@ function usageText(t, info) {
 
 module.exports = plugin.defineWindow((ctx) => {
   const Sessions = ctx.GetService("Sessions")
+  const Tabs = ctx.GetService("Tabs")
   const Server = ctx.GetService("Server")
   const Toast = ctx.GetService("Toast")
   const Dialog = ctx.GetService("Dialog")
@@ -50,6 +51,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   const t = (key) => I18n.T(key)
   const changed = ctx.CreateSignal()
+  let lastSession = Sessions.Routed() || null
 
   // Host-owned editors for Settings inputs
   const leadNoteEditor = ctx.CreateEditor("")
@@ -115,8 +117,31 @@ module.exports = plugin.defineWindow((ctx) => {
     return body
   }
 
+  function tabFallbackSession() {
+    try {
+      const tabs = Tabs.List() || []
+      const tab = tabs.find((item) => item.active && item.directory) || tabs.find((item) => item.directory)
+      if (!tab) return null
+      return {
+        id: tab.sessionId || "",
+        serverId: tab.server || "",
+        directory: tab.directory || "",
+      }
+    } catch {
+      return null
+    }
+  }
+
   function activeSession(explicit) {
-    return explicit || Sessions.Routed() || null
+    if (explicit?.directory) return explicit
+    const routed = Sessions.Routed()
+    if (routed?.directory) {
+      lastSession = routed
+      return routed
+    }
+    const tab = tabFallbackSession()
+    if (tab?.directory) return tab
+    return lastSession || explicit || routed || null
   }
 
   function sessionKey(session) {
@@ -275,7 +300,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (settingsSaving || settingsLoading) return
     const source = workerOverride ? configuration : currentFields()
     if (!source) return
-    const { models, ...payload } = source
+    const { models, directory, ...payload } = source
     if (workerOverride) payload.worker = workerOverride
     const session = activeSession(settingsSession)
     settingsSaving = true
@@ -283,7 +308,7 @@ module.exports = plugin.defineWindow((ctx) => {
     notify()
     try {
       const saved = await callRpc("save", payload, session)
-      configuration = { ...saved, models }
+      configuration = { ...saved, models, directory }
       if (workerOverride && draft) {
         draft = { ...draft, worker: saved.worker, revision: saved.revision }
       } else {
@@ -516,8 +541,9 @@ module.exports = plugin.defineWindow((ctx) => {
     const canSave = !busy && Boolean(draft) && Boolean(fields?.lead) && Boolean(fields?.worker) &&
       maxParallelValid && maxAttemptsValid && maxFixesValid
 
+    const displayDir = configuration?.directory || routed?.directory
     return ui.col(COL_PAGE, [
-      routed?.directory ? ui.text(routed.directory, TEXT_WEAK) : null,
+      displayDir ? ui.text(displayDir, TEXT_WEAK) : null,
       settingsError ? ui.text(settingsError, TEXT_DANGER) : null,
       !fields
         ? settingsLoading
@@ -784,10 +810,20 @@ module.exports = plugin.defineWindow((ctx) => {
     pill.Refresh()
   })
 
-  Sessions.RoutedChanged.Connect(() => {
+  Sessions.RoutedChanged.Connect((session) => {
+    if (session?.directory) lastSession = session
     currentStatus = null
     notify()
     void refreshStatus(false)
+  })
+
+  Tabs.Changed.Connect(() => {
+    const tab = tabFallbackSession()
+    if (tab?.directory && (!lastSession || lastSession.directory !== tab.directory)) {
+      lastSession = tab
+      settingsSession = null
+      notify()
+    }
   })
 
   Sessions.Changed.Connect((session) => {

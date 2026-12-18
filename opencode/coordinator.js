@@ -191,6 +191,7 @@ export function coordinator(ctx) {
     const [config, inventory] = await Promise.all([prefs(), models()])
     return {
       ...config,
+      directory: ctx.location.directory,
       models: inventory.filter((model) => model.enabled && model.capabilities.tools).map((model) => ({
         route: `${model.providerID}/${model.id}`,
         name: model.name,
