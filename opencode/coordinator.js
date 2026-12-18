@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto"
-import { isAbsolute, relative, resolve, sep } from "node:path"
+import { open } from "node:fs/promises"
+import { relative } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import {
-  active, brief, compactThresholdChars, fileScope, leadContextWarnChars, modelRef, PairError, resolveWorkerRoute,
-  reviewerAgent, reviewVerdictMax, sameRoute, scoutAgent, settings, warmReuseMaxChars, workerAgent,
+  active, brief, compactThresholdChars, fileKey, fileScope, leadContextWarnChars, modelRef, PairError,
+  projectContextMaxChars, projectContextRelPath, resolveWorkerRoute, reviewerAgent, reviewVerdictMax, sameRoute,
+  settings, warmReuseMaxChars, workerAgent,
 } from "./policy.js"
 import { checkVector, commands, contract, digest, revisions, runCheck } from "./contract.js"
 import { capture, captureReview, changes, forget, originalBrief, requiresReview, reviewDelta } from "./changes.js"
+import { leadPrompt, reviewerPromptText, workerPrompt } from "./prompts.js"
 import { symbolMap } from "./symbols.js"
 
 const ledgerKey = "sessions-v1"
@@ -67,10 +70,9 @@ function summary(task, tasks, config) {
     ...(request ? { request } : {}),
     ...(task.blocker ? { blocker: task.blocker } : {}),
     ...(task.reviewOf ? { reviewing: task.reviewOf } : {}),
-    ...(task.scout ? { scout: true } : {}),
     ...(task.needsReview ? { peer: task.peer?.state ?? "pending" } : {}),
     ...(task.continuedFrom ? { continuedFrom: task.continuedFrom } : {}),
-    ...(!task.reviewOf && !task.scout && status !== "accepted" && tasks && config ? budget(task, tasks, config) : {}),
+    ...(!task.reviewOf && status !== "accepted" && tasks && config ? budget(task, tasks, config) : {}),
   }
 }
 
@@ -119,6 +121,24 @@ function formatReviewDelta(delta) {
     return `- ${item.file}: +${item.added} -${item.removed}${tag}${ranges}`
   })
   return `${label}\n${lines.join("\n") || "(no changes)"}`
+}
+
+async function readProjectContext(directory) {
+  let handle
+  try {
+    const path = fileKey(directory, projectContextRelPath)
+    handle = await open(path, "r")
+    const { size } = await handle.stat()
+    if (!size || size > 64 * 1024) return ""
+    const buffer = Buffer.alloc(size)
+    const { bytesRead } = await handle.read(buffer)
+    if (bytesRead !== size || buffer.includes(0)) return ""
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer).trim().slice(0, projectContextMaxChars)
+  } catch {
+    return ""
+  } finally {
+    await handle?.close()
+  }
 }
 
 export function coordinator(ctx) {
@@ -195,10 +215,9 @@ export function coordinator(ctx) {
     const pinned = root?.enabled ? root.pinned : undefined
     const tasks = root?.tasks ?? []
     const current = tasks.filter(reserved)
-    const jobs = tasks.filter((task) => !task.reviewOf && !task.scout)
+    const jobs = tasks.filter((task) => !task.reviewOf)
     const reviewTasks = tasks.filter((task) => task.reviewOf)
-    const scoutTasks = tasks.filter((task) => task.scout)
-    const completed = tasks.filter((task) => !reserved(task) && ((!task.reviewOf && !task.scout) || joining?.has(task.id)))
+    const completed = tasks.filter((task) => !reserved(task) && (!task.reviewOf || joining?.has(task.id)))
     const history = joining?.size ? completed.filter((task) => joining.has(task.id)) : completed.slice(-10).reverse()
     return {
       enabled: !!root?.enabled,
@@ -221,7 +240,6 @@ export function coordinator(ctx) {
         firstPass: jobs.filter((task) => task.status === "accepted" && task.attempts === 1).length,
         fixes: jobs.reduce((n, task) => n + task.fixes, 0),
         reviews: reviewTasks.reduce((n, task) => n + (task.attempts ?? 1), 0),
-        scouts: scoutTasks.length,
         changesRequested: reviewTasks.reduce((n, task) => n + (task.changesCount ?? (task.verdict?.state === "changes" ? 1 : 0)), 0),
       },
       usage: { root: usage(native), workers: workerUsage(tasks) },
@@ -249,8 +267,8 @@ export function coordinator(ctx) {
       if (native && !ended && task.status === "queued") return
       const status = ended && native.outcome === "succeeded" ? "review" : ended && native.outcome === "failed" ? "failed" : "interrupted"
       const patch = { status, ...(native ? usage(native) : {}) }
-      if (status === "review" && (task.reviewOf || task.scout)) {
-        patch.status = task.scout ? "scouted" : "reviewed"
+      if (status === "review" && task.reviewOf) {
+        patch.status = "reviewed"
       } else if (status === "review") {
         try {
           const rev = await revisions(task)
@@ -368,7 +386,7 @@ export function coordinator(ctx) {
     const plan = fix ? null : contract(input, root.location.directory, catalog, project?.checkFor, defaultReview)
     const spec = fix ? brief(input.spec, "Failing check and fix brief") : plan.spec
     const original = fix && selected.tasks.find((item) => item.id === input.task_id)
-    if (fix && (!original || original.reviewOf || original.scout)) throw new PairError("Select an implementation worker from this session.")
+    if (fix && (!original || original.reviewOf)) throw new PairError("Select an implementation worker from this session.")
     if (fix && input.review !== undefined && !["lead", "auto", "independent"].includes(input.review)) {
       throw new PairError("Invalid review policy.")
     }
@@ -391,14 +409,15 @@ export function coordinator(ctx) {
     await ctx.permission.assert({ sessionID: parentID, agent: tool.agent, source, action: "subagent", resources: [workerAgent], save: [workerAgent] })
     if (!fix) await allowRead(tool, plan.fields.paths)
     const warmCandidate = !fix && input.continue_from
-      ? selected.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && !item.scout && item.created && !item.superseded)
+      ? selected.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && item.created && !item.superseded)
       : null
-    const [inventory, native, child, warmSession, warmChars] = await Promise.all([
+    const [inventory, native, child, warmSession, warmChars, projectContext] = await Promise.all([
       models(),
       rootSession(parentID),
       original ? session(sessionOf(original)) : null,
       warmCandidate ? session(sessionOf(warmCandidate)).catch(() => null) : null,
       warmCandidate ? contextChars(sessionOf(warmCandidate)) : 0,
+      !fix ? readProjectContext(root.location.directory) : "",
     ])
     modelRef(routeName(selected.pinned.lead), inventory, "Lead")
     const task = await serial(async () => {
@@ -455,6 +474,7 @@ export function coordinator(ctx) {
         ...(canContinue ? { sessionID: warmSid, continuedFrom: warmPrior.id, previousIdle: warmSession.time.idle ?? 0 } : {}),
         ...plan.fields,
         spec: plan.spec,
+        ...(canContinue && warmPrior.projectContext ? { projectContext: warmPrior.projectContext } : projectContext ? { projectContext } : {}),
         directory: native.location.directory, attempts: 0, fixes: 0, created: canContinue,
         route: workerRoute, note: record.pinned.workerNote, startedAt: Date.now(),
         needsReview: plan.fields.review === "independent",
@@ -534,9 +554,9 @@ export function coordinator(ctx) {
       if (baseline) await capture(task, baseline)
       if (!task.created) {
         const child = data(await ctx.session.create({
-          id: sid, parentID, agent: task.reviewOf ? reviewerAgent : task.scout ? scoutAgent : workerAgent,
+          id: sid, parentID, agent: task.reviewOf ? reviewerAgent : workerAgent,
           model: task.route, title: `Pair: ${task.key}`,
-          metadata: { pairModeWorker: true, ...(task.reviewOf && { pairReviewOf: task.reviewOf }), ...(task.scout && { pairScout: true }) },
+          metadata: { pairModeWorker: true, ...(task.reviewOf && { pairReviewOf: task.reviewOf }) },
         }))
         if (child.id !== sid || child.parentID !== parentID || !sameDirectory(child.location.directory, task.directory)) {
           throw new PairError("OpenCode did not create the expected worker session.")
@@ -711,9 +731,10 @@ export function coordinator(ctx) {
     const priorCandidate = owner.lastReviewID
       ? beforeLedger[id]?.tasks.find((item) => item.id === owner.lastReviewID && item.reviewOf === owner.id)
       : null
-    const [inventory, priorSession] = await Promise.all([
+    const [inventory, priorSession, projectContext] = await Promise.all([
       models(),
       priorCandidate?.created ? session(sessionOf(priorCandidate)).catch(() => null) : null,
+      readProjectContext(owner.directory),
     ])
     const currentRev = await revisions(owner)
     if (currentRev.combined !== receipt.revision) throw new PairError("Stale revision. Reverify before review.")
@@ -747,6 +768,7 @@ export function coordinator(ctx) {
         peer = {
           id: `ses_pair${randomUUID().replaceAll("-", "")}`, messageID: `msg_pair${randomUUID().replaceAll("-", "")}`,
           key: `review:${current.key}`, route, directory: current.directory,
+          ...(projectContext ? { projectContext } : {}),
           files: [], paths: [], readPaths: scope(current), attempts: 1, fixes: 0, changesCount: 0,
           reviewOf: current.id, targetRevision: current.revision, status: "starting", created: false,
         }
@@ -1021,8 +1043,8 @@ export function coordinator(ctx) {
     const root = (await state())[tool.sessionID]
     if (!root?.enabled) return wait(tool.sessionID, tool.signal, input.task_id)
     const jobs = input.task_id ? [find(root, input)] : root.tasks.filter((task) =>
-      !task.reviewOf && !task.scout && (active(task) || (task.startedAt && !task.delivered && task.status !== "accepted")))
-    if (jobs.some((task) => task.reviewOf || task.scout)) throw new PairError("Join the implementation task, not a reviewer or scout.")
+      !task.reviewOf && (active(task) || (task.startedAt && !task.delivered && task.status !== "accepted")))
+    if (jobs.some((task) => task.reviewOf)) throw new PairError("Join the implementation task, not its reviewer.")
     let targets = jobs
     if (input.any === true && !input.task_id && jobs.length > 1) {
       targets = await waitAny(tool.sessionID, tool.signal, jobs.map((job) => job.id))
@@ -1040,99 +1062,6 @@ export function coordinator(ctx) {
     if (chars < leadContextWarnChars) return undefined
     const approxK = Math.round(chars / 4000)
     return `Lead context is ~${approxK}K tokens with all tasks settled. Consider /compact or a fresh session before the next milestone to preserve quota.`
-  }
-
-  function validateScoutPaths(directory, paths = []) {
-    if (!Array.isArray(paths) || paths.length > 16) throw new PairError("Supply at most 16 relative scout paths.")
-    const rootDir = resolve(directory)
-    return paths.map((entry) => {
-      if (typeof entry !== "string" || !entry.trim() || entry.length > 520 || /[\x00-\x1f*?<>|]/.test(entry)) {
-        throw new PairError("Scout paths must be relative workspace paths.")
-      }
-      if (isAbsolute(entry) || (process.platform === "win32" && /^[a-z]:/i.test(entry))) {
-        throw new PairError("Scout paths must be relative to the session location.")
-      }
-      const target = resolve(rootDir, entry)
-      const rel = relative(rootDir, target)
-      if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
-        throw new PairError("Scout path is outside the session location.")
-      }
-      return entry.trim()
-    })
-  }
-
-  async function scout(input, tool) {
-    const id = tool.sessionID
-    const question = brief(input.question, "Scout question")
-    if (question.length > 2000) throw new PairError("Scout question must be at most 2000 characters.")
-    if (input.effort !== undefined && !["auto", "low", "medium", "high"].includes(input.effort)) {
-      throw new PairError("Invalid effort level. Use auto, low, medium, or high.")
-    }
-    const [native, before] = await Promise.all([rootSession(id), state()])
-    assertLead(before[id], native, tool.agent)
-    const focusPaths = validateScoutPaths(native.location.directory, input.paths ?? [])
-    await ctx.permission.assert({
-      sessionID: id, agent: tool.agent, action: "subagent", resources: [scoutAgent], save: [scoutAgent],
-      source: { type: "tool", messageID: tool.messageID, id: tool.id },
-    })
-    const inventory = await models()
-    const task = await serial(async () => {
-      const [ledger, config] = await Promise.all([state(), prefs()])
-      const root = ledger[id]
-      assertLead(root, native, tool.agent)
-      if (root.tasks.filter(active).length >= config.maxParallel) {
-        throw new PairError("No free slot for scout. Join a running worker first.")
-      }
-      const route = input.effort && input.effort !== "auto"
-        ? resolveWorkerRoute({ ...config, worker: config.reviewer || config.worker }, inventory, { effort: input.effort })
-        : config.reviewer
-          ? modelRef(config.reviewer, inventory, "Scout")
-          : resolveWorkerRoute(config, inventory, { fix: false })
-      const entry = {
-        id: `ses_pair${randomUUID().replaceAll("-", "")}`,
-        messageID: `msg_pair${randomUUID().replaceAll("-", "")}`,
-        key: "scout",
-        scout: true,
-        route,
-        directory: native.location.directory,
-        files: [], paths: [], readPaths: [],
-        attempts: 1, fixes: 0, status: "starting", created: false,
-      }
-      root.tasks.push(entry)
-      launches.set(entry.id, true)
-      try { await ctx.storage.set(ledgerKey, ledger) }
-      catch (error) { launches.delete(entry.id); throw error }
-      return entry
-    })
-    const outline = focusPaths.length ? await symbolMap(native.location.directory, focusPaths) : ""
-    const promptText = [
-      "Read-only codebase scout request.",
-      "",
-      `Question: ${question}`,
-      ...(focusPaths.length ? [`Focus paths: ${JSON.stringify(focusPaths)}`] : []),
-      ...(project?.context ? ["", `Project conventions:\n${String(project.context).slice(0, 1200)}`] : []),
-      ...(outline ? ["", "Symbol map (use read with offset/limit):", outline] : []),
-    ].join("\n")
-    await dispatch(task, tool, promptText)
-    await wait(id, tool.signal, task.id)
-    const settled = taskById(await state(), task.id)
-    let briefText = ""
-    if (ctx.session.context) {
-      try {
-        const messages = data(await ctx.session.context({ sessionID: sessionOf(task) }))
-        const last = Array.isArray(messages) ? messages.findLast((m) => m.type === "assistant") : null
-        if (last?.content) {
-          briefText = last.content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim()
-        }
-      } catch { /* fallback below */ }
-    }
-    return {
-      id: task.id,
-      status: settled?.status ?? "scouted",
-      worker: routeName(task.route),
-      summary: briefText ? briefText.slice(0, 3000) : "(Scout returned no text summary.)",
-      usage: settled ? usage(settled) : null,
-    }
   }
 
   async function batch(input, tool) {
@@ -1399,7 +1328,7 @@ export function coordinator(ctx) {
   async function compact(id) {
     const { enabled, lead, worker, reviewer, mode, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged } = await status(id)
     const tasks = (await state())[id]?.tasks ?? []
-    const outstanding = tasks.filter((task) => !task.reviewOf && !task.scout && task.status !== "accepted")
+    const outstanding = tasks.filter((task) => !task.reviewOf && task.status !== "accepted")
     return { enabled, lead, worker, reviewer, mode, defaultReview, adaptiveEffort, pending, ready, slots, checks, settingsChanged,
       failed: outstanding.filter((task) => ["failed", "interrupted"].includes(task.status)).length,
       tasks: [...outstanding.filter(reserved), ...outstanding.filter((task) => !reserved(task)).slice(-10)]
@@ -1475,8 +1404,32 @@ export function coordinator(ctx) {
     })
   }
 
+  async function promptSnapshot(sessionID) {
+    const [config, ledger, projectContext] = await Promise.all([prefs(), state(), readProjectContext(ctx.location.directory)])
+    const root = sessionID ? ledger[sessionID] : undefined
+    const pinned = root?.enabled ? root.pinned : undefined
+    const mode = (pinned ?? config).mode ?? "auto"
+    const defaultReview = (pinned ?? config).defaultReview ?? "lead"
+    const leadNote = pinned ? pinned.leadNote : config.leadNote
+    const workerNote = pinned ? pinned.workerNote : config.workerNote
+    const checks = [...catalog.keys()]
+    return {
+      pinned: !!pinned,
+      mode,
+      defaultReview,
+      checks,
+      hasProjectContext: !!projectContext,
+      prompts: {
+        lead: leadPrompt(leadNote, checks, mode, defaultReview),
+        worker: workerPrompt(workerNote, projectContext),
+        reviewer: reviewerPromptText(projectContext),
+      },
+    }
+  }
+
   return {
     state, prefs, preferences, save, status, setEnabled, launch, wait, accept, fallbackApplied, rootSession,
-    assertLead, run, quick, join, compact, result, verify, finish, verdict, cancelled, block, scout, batch, checkNames: [...catalog.keys()],
+    assertLead, run, quick, join, compact, result, verify, finish, verdict, cancelled, block, batch,
+    prompts: promptSnapshot, checkNames: [...catalog.keys()],
   }
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -642,25 +642,6 @@ test("large input file injects a compact symbol map into the initial worker brie
   assert.match(prompts[0].text, /L2: route\(self, goal\)/)
 })
 
-test("pair_scout runs a read-only scout child, injects symbol maps, and returns a concise brief without polluting jobs", async (t) => {
-  const { pair, ctx, children, prompts, write, finish } = await fixture(t)
-  const bigPy = ["class Engine:", "    def run(self):", "        pass", ...Array.from({ length: 300 }, (_, i) => `# pad ${i} ${"x".repeat(25)}`)].join("\n")
-  write(bigPy, "engine.py")
-  ctx.session.context = ({ sessionID }) => [{ type: "assistant", content: [{ type: "text", text: `Scout brief for ${sessionID}: Engine.run at L2.` }] }]
-  ctx.session.wait = ({ sessionID }) => {
-    assert.equal(children.get(sessionID).agent, "pair-scout")
-    finish(sessionID)
-  }
-  const res = await pair.scout({ question: "Where is Engine.run defined?", paths: ["engine.py"] }, tool())
-  assert.equal(res.status, "scouted")
-  assert.match(res.summary, /Engine\.run at L2/)
-  assert.match(prompts[0].text, /L1: Engine/)
-  const view = await pair.status("sesA")
-  assert.equal(view.total, 0)
-  assert.equal(view.stats.scouts, 1)
-  await assert.rejects(pair.scout({ question: "Bad path", paths: ["../outside.py"] }, tool()), /outside/)
-})
-
 test("pair_batch executes a dependency DAG in one call, serializes overlapping files, chains warm workers, and auto-accepts", async (t) => {
   const { pair, ctx, prompts, write, finish } = await fixture(t, {
     maxParallel: 2,
@@ -747,4 +728,34 @@ test("batch pair_accept accepts multiple tasks in one call and surfaces contextH
   assert.equal(res.accepted[0].status, "accepted")
   assert.equal(res.accepted[1].status, "accepted")
   assert.match(res.contextHint, /~150K tokens/)
+})
+
+test("pair.prompts returns exact active system prompts for all three roles", async (t) => {
+  const { pair } = await fixture(t, { checks: { ok: [process.execPath, "--version"] } })
+  const activePrompts = await pair.prompts("sesA")
+  assert.equal(activePrompts.pinned, true)
+  assert.match(activePrompts.prompts.lead, /evaluate the feedback on its merits/)
+  assert.match(activePrompts.prompts.lead, /Checks: ok/)
+  assert.match(activePrompts.prompts.worker, /Pair Worker/)
+  assert.doesNotMatch(activePrompts.prompts.worker, /Minimize thinking tokens/)
+  assert.match(activePrompts.prompts.reviewer, /Independent read-only reviewer/)
+  assert.equal(activePrompts.prompts.scout, undefined)
+  await pair.setEnabled("sesA", false)
+  const preview = await pair.prompts("sesA")
+  assert.equal(preview.pinned, false)
+})
+
+test("shared .pair/context.md is loaded, capped at 3000 chars, snapshotted onto tasks, and exposed in pair.prompts", async (t) => {
+  const { pair, directory } = await fixture(t)
+  mkdirSync(join(directory, ".pair"), { recursive: true })
+  writeFileSync(join(directory, ".pair", "context.md"), "# Jarvis Context\n" + "A".repeat(4000), "utf8")
+  const activePrompts = await pair.prompts("sesA")
+  assert.equal(activePrompts.hasProjectContext, true)
+  assert.match(activePrompts.prompts.worker, /Shared project context \(\.pair\/context\.md\):/)
+  assert.match(activePrompts.prompts.worker, /# Jarvis Context/)
+  assert.match(activePrompts.prompts.reviewer, /# Jarvis Context/)
+  const launched = await pair.launch(request, tool(), false)
+  const ledger = await pair.state()
+  const task = ledger.sesA.tasks.find((item) => item.id === launched.id)
+  assert.equal(task.projectContext.length, 3000)
 })

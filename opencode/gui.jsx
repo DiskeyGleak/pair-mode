@@ -16,6 +16,9 @@ const words = {
     mode: "Delegation", auto: "Auto", economy: "Economy", strict: "Strict",
     defaultReview: "Default review", reviewLead: "Lead review", reviewAuto: "Auto (large diffs)", reviewIndependent: "Independent",
     adaptiveEffort: "Adaptive effort", adaptiveOn: "Medium first, high on retry", adaptiveOff: "Always use worker variant",
+    systemPrompts: "System prompts", viewPrompts: "View system prompts", promptRole: "Role",
+    copyPrompt: "Copy prompt", copied: "Prompt copied", pinnedPrompt: "Active session (pinned)", savedPrompt: "Saved settings preview",
+    chars: "chars", close: "Close", loadingPrompts: "Loading system prompts…",
     blocked: "Blocked", decision: "Decision needed", scope: "Scope change needed", environment: "Environment issue",
     busy: "The root session is busy.", starting: "Starting", running: "Working", review: "Worker done · awaiting review",
     accepted: "Accepted by Lead", failed: "Worker failed", interrupted: "Interrupted",
@@ -37,6 +40,9 @@ const words = {
     mode: "Делегирование", auto: "Авто", economy: "Экономный", strict: "Строгий",
     defaultReview: "Ревью по умолчанию", reviewLead: "Ведущий", reviewAuto: "Авто (крупные правки)", reviewIndependent: "Независимое",
     adaptiveEffort: "Адаптивное усилие", adaptiveOn: "Medium сначала, high при повторе", adaptiveOff: "Всегда вариант исполнителя",
+    systemPrompts: "Системные промпты", viewPrompts: "Показать системные промпты", promptRole: "Роль",
+    copyPrompt: "Копировать промпт", copied: "Промпт скопирован", pinnedPrompt: "Активная сессия (закреплено)", savedPrompt: "Предпросмотр настроек",
+    chars: "симв.", close: "Закрыть", loadingPrompts: "Загрузка системных промптов…",
     blocked: "Приостановлено", decision: "Нужно решение", scope: "Нужно изменить границы", environment: "Ошибка окружения",
     busy: "Основная сессия занята.", starting: "Запуск", running: "В работе", review: "Исполнитель завершил · ждёт проверки",
     accepted: "Принято ведущим", failed: "Ошибка исполнителя", interrupted: "Прервано",
@@ -110,12 +116,78 @@ function ReviewerRole({ ctx, draft, change, catalog, saving }) {
   )
 }
 
+function PromptInspector({ ctx, data, loading, error, onReload }) {
+  const { ui, t } = ctx
+  const [role, setRole] = createSignal("lead")
+  const text = () => data()?.prompts?.[role()] ?? ""
+  const copy = async () => {
+    const content = text()
+    if (!content) return
+    await ctx.system.copy(content)
+    ctx.toast.show({ title: t("copied"), variant: "success" })
+  }
+  return (
+    <div style={{ display: "flex", "flex-direction": "column", gap: "0.75rem" }}>
+      <Show when={error()}><p role="alert">{error()}</p></Show>
+      <Show when={loading() && !data()}><p>{t("loadingPrompts")}</p></Show>
+      <Show when={data()}>
+        <div style={{ display: "flex", "flex-wrap": "wrap", "align-items": "center", "justify-content": "space-between", gap: "0.5rem" }}>
+          <div style={{ display: "flex", "align-items": "center", gap: "0.5rem" }}>
+            <ui.Select label={t("promptRole")} value={role()}
+              options={[
+                { value: "lead", label: t("lead") },
+                { value: "worker", label: t("worker") },
+                { value: "reviewer", label: t("reviewer") },
+              ]}
+              onChange={(value) => setRole(value)} />
+            <span style={{ "font-size": "0.8rem", opacity: 0.75 }}>
+              {data().pinned ? t("pinnedPrompt") : t("savedPrompt")} · {text().length} {t("chars")}
+            </span>
+          </div>
+          <div style={{ display: "flex", "align-items": "center", gap: "0.5rem" }}>
+            <Show when={onReload}>
+              <ui.Button disabled={loading()} onClick={() => void onReload()}>{t("reload")}</ui.Button>
+            </Show>
+            <ui.Button disabled={!text()} onClick={() => void copy()}>{t("copyPrompt")}</ui.Button>
+          </div>
+        </div>
+        <div style={{ "max-height": "22rem", overflow: "auto" }}>
+          <ui.Code content={text()} language="text" />
+        </div>
+      </Show>
+    </div>
+  )
+}
+
+function PromptDialog({ ctx, session, close }) {
+  const { ui, t } = ctx
+  const [data, setData] = createSignal(null)
+  const [loading, setLoading] = createSignal(false)
+  const [error, setError] = createSignal("")
+  const load = async () => {
+    setLoading(true)
+    setError("")
+    try {
+      setData(await rpcFor(ctx, session).prompts(session?.id ? { sessionID: session.id } : {}, { location: session?.location }))
+    } catch (issue) { setError(failure(issue)) }
+    finally { setLoading(false) }
+  }
+  onMount(() => void load())
+  return (
+    <ui.Dialog title={t("systemPrompts")} size="x-large"
+      footer={<ui.Button onClick={close}>{t("close")}</ui.Button>}>
+      <PromptInspector ctx={ctx} data={data} loading={loading} error={error} onReload={load} />
+    </ui.Dialog>
+  )
+}
+
 function Settings({ ctx, session: target, onSaved }) {
   const { ui, t } = ctx
   // Keep the settings editor bound to the workspace from which it was opened.
   const session = target ?? ctx.sessions.current()
   const options = { location: session?.location }
   const [configuration, setConfiguration] = createSignal()
+  const [promptData, setPromptData] = createSignal(null)
   const [draft, setDraft] = createSignal(null)
   const [saving, setSaving] = createSignal(false)
   const [loading, setLoading] = createSignal(false)
@@ -133,7 +205,12 @@ function Settings({ ctx, session: target, onSaved }) {
     setLoading(true)
     setError("")
     try {
-      setConfiguration(await rpcFor(ctx, session).settings({}, options))
+      const [cfg, prompts] = await Promise.all([
+        rpcFor(ctx, session).settings({}, options),
+        rpcFor(ctx, session).prompts(session?.id ? { sessionID: session.id } : {}, options),
+      ])
+      setConfiguration(cfg)
+      setPromptData(prompts)
       setDraft(null)
     } catch (issue) { setError(failure(issue)) }
     finally { setLoading(false) }
@@ -150,6 +227,7 @@ function Settings({ ctx, session: target, onSaved }) {
       const saved = await rpcFor(ctx, session).save(value, options)
       setConfiguration({ ...saved, models })
       setDraft((prior) => worker && prior ? { ...prior, worker: saved.worker, revision: saved.revision } : null)
+      setPromptData(await rpcFor(ctx, session).prompts(session?.id ? { sessionID: session.id } : {}, options))
       onSaved()
       ctx.toast.show({ title: worker ? `${t("workerSaved")}: ${saved.worker}` : t("saved"), variant: "success" })
     } catch (issue) {
@@ -202,6 +280,11 @@ function Settings({ ctx, session: target, onSaved }) {
               onClick={() => void save()}>{t("save")}</ui.Button>
           </ui.SettingsRow>
         </ui.SettingsSection>
+        <ui.SettingsSection title={t("systemPrompts")}>
+          <div style={{ padding: "0.75rem" }}>
+            <PromptInspector ctx={ctx} data={promptData} loading={loading} error={() => ""} />
+          </div>
+        </ui.SettingsSection>
       </Show>
     </ui.SettingsLayout>
   )
@@ -218,6 +301,10 @@ export default Plugin.define({
     const configure = () => {
       settingsSession = ctx.sessions.current()
       ctx.layout.settings(ctx.id)
+    }
+    const openPrompts = (target) => {
+      const session = target ?? ctx.sessions.current()
+      ctx.dialogs.open((dialog) => <PromptDialog ctx={ctx} session={session} close={dialog.close} />)
     }
     const toast = (error) => ctx.toast.show({ title: ctx.t("error"), description: failure(error), variant: "error" })
 
@@ -285,6 +372,9 @@ export default Plugin.define({
     ctx.add(Command, () => ({
       id: "settings", title: ctx.t("configure"), run: configure,
     }))
+    ctx.add(Command, () => ({
+      id: "prompts", title: ctx.t("viewPrompts"), run: () => openPrompts(),
+    }))
     ctx.add(ComposerPill, {
       id: "pair",
       show({ session }) {
@@ -300,6 +390,7 @@ export default Plugin.define({
             { id: "toggle", label: ctx.t(view.enabled ? "disable" : "enable"),
               ...(actionable ? { run: () => void toggle(session, !view.enabled) } : { detail: ctx.t("busy") }) },
             { id: "settings", label: ctx.t("configure"), run: configure },
+            { id: "prompts", label: ctx.t("systemPrompts"), run: () => openPrompts(session) },
             { id: "refresh", label: ctx.t("reload"), run: () => void update(true) },
             { id: "mode", label: ctx.t("mode"), detail: ctx.t(view.mode ?? "auto") },
             { id: "lead", label: ctx.t("lead"), detail: view.lead || ctx.t("unset") },

@@ -18,6 +18,7 @@ export const Pair = Rpc.define({
     status: { input: object({ sessionID: string }), output, errors },
     setEnabled: { input: object({ sessionID: string, enabled: boolean }), output, errors },
     settings: { input: object({}), output, errors },
+    prompts: { input: object({ sessionID: string }, []), output, errors },
     save: {
       input: object({
         revision: integer,

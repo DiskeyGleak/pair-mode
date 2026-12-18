@@ -3,16 +3,16 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { claimed, coordinator, data, workerFor } from "./coordinator.js"
 import {
   active, brief, editInput, exactReplacement, fileKey, isThirdPartyPath, leadFiles, leadPatchInput, mutations, PairError,
-  reviewerAgent, reviewerInspectTools, reviewerTools, reviewLimits, reviewVerdictMax, sameRoute, scoutAgent, scoutLimits,
-  scoutTools, workerAgent, workerLimits, workerPatchFiles, workerTools,
+  projectContextRelPath, reviewerAgent, reviewerInspectTools, reviewerTools, reviewLimits, reviewVerdictMax, sameRoute,
+  workerAgent, workerLimits, workerPatchFiles, workerTools,
 } from "./policy.js"
-import { leadPrompt, reviewerPrompt, scoutPrompt, workerPrompt } from "./prompts.js"
+import { leadPrompt, reviewerPromptText, workerPrompt } from "./prompts.js"
 import { object, Pair, string } from "./rpc.js"
 import { appendResultNote, capShellOutput, dedupeReadResult } from "./shaping.js"
 
-const pairTools = new Set(["pair_run", "pair_batch", "pair_scout", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"])
+const pairTools = new Set(["pair_run", "pair_batch", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"])
 const delegation = new Set(["subagent", "task", "workflow"])
-const managed = (agent) => agent === workerAgent || agent === reviewerAgent || agent === scoutAgent
+const managed = (agent) => agent === workerAgent || agent === reviewerAgent
 const json = (value) => ({ content: typeof value === "string" ? value : JSON.stringify(value) })
 const deny = (message) => { throw new ToolError({ message }) }
 
@@ -37,7 +37,6 @@ export default Plugin.define({
     const grants = new Map()
     const fallbacks = new Map()
     const reviewCalls = new Map()
-    const scoutCalls = new Map()
     const workerCalls = new Map()
     const workerNudges = new Map()
     const seenReads = new Map()
@@ -47,14 +46,6 @@ export default Plugin.define({
         agent.mode = "subagent"
         agent.hidden = true
         agent.description = "Pair Mode's independent read-only reviewer."
-        agent.permissions = [...agent.permissions, ...["shell", "edit", "execute", "subagent", "external_directory"].map((action) => ({
-          action, resource: "*", effect: "deny",
-        }))]
-      })
-      editor.update(scoutAgent, (agent) => {
-        agent.mode = "subagent"
-        agent.hidden = true
-        agent.description = "Pair Mode's cheap read-only codebase scout."
         agent.permissions = [...agent.permissions, ...["shell", "edit", "execute", "subagent", "external_directory"].map((action) => ({
           action, resource: "*", effect: "deny",
         }))]
@@ -74,17 +65,17 @@ export default Plugin.define({
       const root = ledger[event.sessionID]
       const task = workerFor(ledger, event.sessionID)
       if (task || managed(event.agent)) {
-        const expectedAgent = task?.reviewOf ? reviewerAgent : task?.scout ? scoutAgent : workerAgent
+        const expectedAgent = task?.reviewOf ? reviewerAgent : workerAgent
         if (!task || !active(task) || event.agent !== expectedAgent || !sameRoute(event.model, task.route)) {
           throw new PairError("Pair worker is inactive or its agent/model does not match the assigned route.")
         }
-        const allowed = task.reviewOf ? reviewerTools : task.scout ? scoutTools : workerTools
+        const allowed = task.reviewOf ? reviewerTools : workerTools
         for (const name of Object.keys(event.tools)) {
           if (!allowed.has(name)) delete event.tools[name]
         }
         event.system.push({
           type: "text",
-          text: task.reviewOf ? reviewerPrompt : task.scout ? scoutPrompt : workerPrompt(task.note),
+          text: task.reviewOf ? reviewerPromptText(task.projectContext) : workerPrompt(task.note, task.projectContext),
         })
         return
       }
@@ -145,21 +136,6 @@ export default Plugin.define({
           if (reviewCalls.size >= 64) reviewCalls.delete(reviewCalls.keys().next().value)
           reviewCalls.set(budgetKey, count + 1)
         }
-        return
-      }
-      if (task?.scout || event.agent === scoutAgent) {
-        if (!task?.scout || !active(task) || event.agent !== scoutAgent || !scoutTools.has(event.tool)) {
-          deny("Scouts can only read, glob, and grep project files.")
-        }
-        if (isThirdPartyPath(task.directory, event.input)) {
-          deny("Third-party directories (.venv, node_modules, site-packages) are outside scout scope.")
-        }
-        const count = scoutCalls.get(task.id) ?? 0
-        if (count >= scoutLimits.maxCalls) {
-          deny(`Scout inspection budget (${scoutLimits.maxCalls} calls) reached. Return your concise brief now.`)
-        }
-        if (scoutCalls.size >= 64) scoutCalls.delete(scoutCalls.keys().next().value)
-        scoutCalls.set(task.id, count + 1)
         return
       }
       if (task || event.agent === workerAgent) {
@@ -224,6 +200,11 @@ export default Plugin.define({
           return
         }
       }
+      const contextDoc = (() => {
+        try { return fileKey(native.location.directory, projectContextRelPath) }
+        catch { return null }
+      })()
+      if (contextDoc && files.every((file) => file === contextDoc)) return
       if (record.pinned.mode === "strict") deny("Strict Pair Mode requires delegation or an exact pair_smart_fix grant.")
     })
 
@@ -245,7 +226,7 @@ export default Plugin.define({
         }
         return
       }
-      if (event.agent === reviewerAgent || event.agent === scoutAgent) {
+      if (event.agent === reviewerAgent) {
         if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result)
         return
       }
@@ -304,11 +285,6 @@ export default Plugin.define({
         after: { type: "array", items: task_key, maxItems: 12 },
         request_id, continue_from: string,
       }, ["task_key", "files", "objective", "constraints", "acceptance"])
-      registerTool(editor, "pair_scout", "Run a cheap read-only DeepSeek scout to inspect files and return a compact technical brief (paths, line ranges, symbols, invariants) without burning Lead turns or context.", object({
-        question: { type: "string", maxLength: 2000 },
-        paths: { type: "array", items: string, maxItems: 16 },
-        effort,
-      }, ["question"]), (input, tool) => pair.scout(input, tool))
       registerTool(editor, "pair_batch", "Execute a dependency DAG of 1–12 scoped tasks in one Lead turn. Runs independent tasks in parallel, chains dependent tasks on warm workers, runs checks & bounded repairs, auto-accepts passing tasks (default true), and returns a compact milestone summary.", object({
         batch_id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,32}$" },
         auto_accept: { type: "boolean" },
@@ -367,11 +343,22 @@ export default Plugin.define({
     await ctx.command.transform((editor) => {
       editor.add({
         name: "pair",
-        description: "Pair Mode in this session: /pair on|off|status",
+        description: "Pair Mode in this session: /pair on|off|status|prompts [lead|worker|reviewer]",
         async execute({ sessionID, prompt }) {
-          const argument = prompt.text.trim().toLowerCase() || "status"
+          const parts = prompt.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
+          const argument = parts[0] || "status"
           const report = async () => {
-            if (!["on", "off", "status"].includes(argument)) throw new PairError("Usage: /pair on|off|status")
+            if (argument === "prompts") {
+              const role = parts[1]
+              const roles = ["lead", "worker", "reviewer"]
+              if (role && !roles.includes(role)) throw new PairError("Usage: /pair prompts [lead|worker|reviewer]")
+              const info = await pair.prompts(sessionID)
+              const header = `Pair Mode system prompts (${info.pinned ? "active pinned session" : "saved settings"} · mode=${info.mode} · defaultReview=${info.defaultReview})`
+              const selected = role ? [role] : roles
+              const sections = selected.map((name) => `### ${name[0].toUpperCase()}${name.slice(1)} (${info.prompts[name].length} chars)\n\`\`\`text\n${info.prompts[name]}\n\`\`\``)
+              return `${header}\n\n${sections.join("\n\n")}`
+            }
+            if (!["on", "off", "status"].includes(argument)) throw new PairError("Usage: /pair on|off|status|prompts [role]")
             const view = argument === "status" ? await pair.status(sessionID) : await pair.setEnabled(sessionID, argument === "on")
             const work = view.tasks.map((task) => `${task.key}: ${task.status}`).join(", ")
             return `Pair Mode ${view.enabled ? "on" : "off"}. Lead: ${view.lead || "unset"}; Next worker: ${view.worker || "unset"}.${work ? ` Tasks: ${work}.` : ""}`
@@ -382,7 +369,8 @@ export default Plugin.define({
             if (!(error instanceof PairError)) throw error
             text = error.message
           }
-          await ctx.session.synthetic({ sessionID, text, description: text, resume: false })
+          const description = argument === "prompts" ? "Pair Mode system prompts" : text
+          await ctx.session.synthetic({ sessionID, text, description, resume: false })
         },
       })
     })
@@ -400,6 +388,7 @@ export default Plugin.define({
       status: rpc(({ sessionID }) => pair.status(sessionID)),
       setEnabled: rpc(({ sessionID, enabled }) => pair.setEnabled(sessionID, enabled)),
       settings: rpc(() => pair.preferences()),
+      prompts: rpc(({ sessionID }) => pair.prompts(sessionID)),
       save: rpc((input) => pair.save(input)),
     })
     const controller = new AbortController()
