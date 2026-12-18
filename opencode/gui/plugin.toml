@@ -1,0 +1,49 @@
+id = "pair-mode"
+name = "Pair Mode"
+version = "0.3.0"
+contract = "1.15"
+description = "Lead and worker orchestration settings, status pill, and system prompt viewer."
+entry = "init.js"
+capabilities = ["server-write"]
+
+[[settings_search]]
+id = "lead-model"
+page = "pair-mode"
+title = "Lead model"
+description = "Model used by the Pair Mode Lead session"
+keywords = "pair lead model route"
+
+[[settings_search]]
+id = "worker-model"
+page = "pair-mode"
+title = "Worker model"
+description = "Model used for delegated Pair Mode workers"
+keywords = "pair worker model route"
+
+[[settings_search]]
+id = "reviewer-model"
+page = "pair-mode"
+title = "Reviewer model"
+description = "Optional separate model for independent review"
+keywords = "pair reviewer model"
+
+[[settings_search]]
+id = "mode"
+page = "pair-mode"
+title = "Delegation mode"
+description = "Auto, economy, or strict delegation mode"
+keywords = "pair delegation mode auto economy strict"
+
+[[settings_search]]
+id = "default-review"
+page = "pair-mode"
+title = "Default review"
+description = "Lead review, auto for large diffs, or independent review"
+keywords = "pair review lead auto independent"
+
+[[settings_search]]
+id = "adaptive-effort"
+page = "pair-mode"
+title = "Adaptive effort"
+description = "Start workers at medium effort and escalate on retry"
+keywords = "pair adaptive effort reasoning"
