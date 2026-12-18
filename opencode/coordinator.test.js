@@ -649,8 +649,8 @@ test("large input file injects a compact symbol map into the initial worker brie
   write(bigPy, "router.py")
   await pair.run({ ...request, files: ["out.py"], inputs: ["router.py"] }, tool())
   assert.match(prompts[0].text, /Reference symbol map/)
-  assert.match(prompts[0].text, /L1: Router/)
-  assert.match(prompts[0].text, /L2: route\(self, goal\)/)
+  assert.match(prompts[0].text, /L1: class Router/)
+  assert.match(prompts[0].text, /L2: Router.route\(self, goal\)/)
 })
 
 test("pair_batch executes a dependency DAG in one call, serializes overlapping files, chains warm workers, and auto-accepts", async (t) => {

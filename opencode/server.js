@@ -612,6 +612,7 @@ function leadPrompt(note, checks = [], defaultReview = "lead") {
 Delegate bulk implementation to Workers in parallel batches. Handle tiny direct edits, wording fixes, post-worker touch-ups, and .pair/context.md updates yourself when editing directly is faster and cheaper than another round-trip.
 Brief Workers with the end goal or symptom, exact writable files, dependency inputs, invariants, and falsifiable acceptance criteria. Let the Worker choose the simplest implementation; avoid duplicating algorithms in prose. Group related edits; keep new scope out of repairs.
 For unfamiliar code, use pair_outline to locate declarations, then read the exact source, callers and tests that matter. Follow explicit user reading requirements. Own difficult diagnosis and risk decisions. A Worker can reproduce a failure and gather evidence; verify the decisive observations yourself.
+Pair previews omit text. Use read(offset, limit) for current code, pair_outline(query=...) to find omitted names, and pair_output(id, offset) for the original result. Expand missing evidence before drawing conclusions. Never repeat a side effect just to see its output.
 
 Judgment & execution:
 - When the user challenges your work, evaluate the feedback on its merits. If your reasoning still holds, defend it. If you're unsure, investigate further. If you were wrong, acknowledge the specific mistake and correct it.
@@ -665,10 +666,6 @@ var MAX_BYTES = 256 * 1024;
 var MAX_SYMBOLS_PER_FILE = 35;
 var MAX_TOTAL_CHARS = 2500;
 var patterns = {
-  python: [
-    /^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*\s*\([^)]*\)(?:\s*->\s*[^:]+)?)\s*:/,
-    /^(\s*)class\s+([A-Za-z_]\w*(?:\([^)]*\))?)\s*:/
-  ],
   js: [
     /^(\s*)(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*\s*\([^)]*\))/,
     /^(\s*)(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*(?:\s+extends\s+[A-Za-z_$.][\w$.]*)?)/,
@@ -693,14 +690,60 @@ function languageFor(file) {
   if (ext === ".rs") return "rust";
   return null;
 }
-function extractOutline(file, text) {
+function pythonHeader(lines2, start, offset) {
+  let depth = 0, quote = "", header = "";
+  for (let i = start; i < Math.min(start + 48, lines2.length); i++) {
+    const line = lines2[i];
+    for (let j = i === start ? offset : 0; j < line.length; j++) {
+      const ch = line[j];
+      if (quote) {
+        if (ch === "\\") {
+          header += line.slice(j, j + 2);
+          j++;
+          continue;
+        }
+        if (ch === quote) quote = "";
+      } else if (ch === "#") break;
+      else if (ch === "'" || ch === '"') quote = ch;
+      else if ("([{".includes(ch)) depth++;
+      else if (")]}".includes(ch)) depth--;
+      else if (ch === ":" && depth === 0) return header.trim();
+      header += ch;
+      if (header.length > 2e3) return null;
+    }
+    if (!depth || quote) return null;
+    header += " ";
+  }
+  return null;
+}
+function extractOutline(file, text, query = "") {
   const lang = languageFor(file);
   if (!lang) return null;
   const matchers = patterns[lang];
   const lines2 = text.split(/\r?\n/);
   const all = [];
+  let owner = "";
+  let memberIndent = 0;
   for (let i = 0; i < lines2.length; i++) {
     const line = lines2[i];
+    if (lang === "python") {
+      if (/^[^\s#]/.test(line)) {
+        owner = "";
+        memberIndent = 0;
+      }
+      if (owner && !memberIndent && /^\s+[^#\s]/.test(line)) memberIndent = line.search(/\S/);
+      const match = /^([ \t]*)(class|(?:async\s+)?def)\s+([A-Za-z_]\w*)/.exec(line);
+      if (!match || match[1] && (!owner || match[1].length !== memberIndent)) continue;
+      const [, indent, kind, name] = match;
+      const header = pythonHeader(lines2, i, match[0].length - name.length);
+      const sig = header?.replace(/\s+/g, " ") ?? `${name}(\u2026)`;
+      const label = indent ? `${owner}.` : kind === "class" ? "class " : "";
+      const priority = !name.startsWith("_") || name === "__init__";
+      const width = priority ? 360 : 110;
+      all.push({ line: i + 1, text: `L${i + 1}: ${label}${sig.length > width ? sig.slice(0, width - 1) + "\u2026" : sig}`, priority });
+      if (!indent && kind === "class") owner = name;
+      continue;
+    }
     for (const regex of matchers) {
       const match = regex.exec(line);
       if (!match) continue;
@@ -714,16 +757,21 @@ function extractOutline(file, text) {
     }
   }
   if (!all.length) return null;
-  let selected = all;
-  if (all.length > MAX_SYMBOLS_PER_FILE) {
-    const primary = all.filter((item) => item.priority);
-    const secondary = all.filter((item) => !item.priority);
-    selected = [...primary.slice(0, MAX_SYMBOLS_PER_FILE), ...secondary.slice(0, Math.max(0, MAX_SYMBOLS_PER_FILE - primary.length))].sort((a, b) => a.line - b.line);
+  const matches = query ? all.filter((item) => item.text.toLowerCase().includes(query.toLowerCase())) : all;
+  const selected = [];
+  let space = MAX_TOTAL_CHARS - file.length - 120;
+  for (const item of [...matches.filter((m) => m.priority), ...matches.filter((m) => !m.priority)]) {
+    if (selected.length >= MAX_SYMBOLS_PER_FILE) break;
+    if (item.text.length + 1 > space) continue;
+    selected.push(item);
+    space -= item.text.length + 1;
   }
-  return `${file} (${lines2.length} lines):
+  selected.sort((a, b) => a.line - b.line);
+  const detail = selected.length < matches.length ? "; narrow with query or grep" : "";
+  return `${file} (${lines2.length} lines; ${selected.length}/${matches.length} detected${detail}):
 ${selected.map((item) => item.text).join("\n")}`;
 }
-async function symbolMap(directory, files, { minimum = MIN_BYTES } = {}) {
+async function symbolMap(directory, files, { minimum = MIN_BYTES, query = "" } = {}) {
   if (!files?.length) return "";
   const sections = [];
   let total = 0;
@@ -739,7 +787,7 @@ async function symbolMap(directory, files, { minimum = MIN_BYTES } = {}) {
       const { bytesRead } = await handle.read(buffer);
       if (bytesRead !== size || buffer.includes(0)) continue;
       const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
-      const outline = extractOutline(file, text);
+      const outline = extractOutline(file, text, query);
       if (!outline) continue;
       if (total + outline.length > MAX_TOTAL_CHARS) {
         const remaining = MAX_TOTAL_CHARS - total;
@@ -1989,7 +2037,7 @@ ${checked.reviewer.report}`;
     const paths = fileScope(root.location.directory, input.files);
     await allowRead(tool, paths);
     const files = await Promise.all(input.files.map(async (file) => {
-      const map = await symbolMap(root.location.directory, [file], { minimum: 0 });
+      const map = await symbolMap(root.location.directory, [file], { minimum: 0, query: input.query?.trim() });
       return map || `${file}: no index available; use read or grep.`;
     }));
     return files.join("\n\n");
@@ -2518,7 +2566,7 @@ var Pair = Rpc.define({
 });
 
 // shaping.js
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
 var MAX_SESSIONS = 64;
 var MAX_READS_PER_SESSION = 128;
 function resultText(result) {
@@ -2532,7 +2580,7 @@ function resultText(result) {
 function replaceResultText(result, text) {
   if (!result) return result;
   if (typeof result.content === "string") return { ...result, content: text };
-  if (Array.isArray(result.content)) return { ...result, content: [{ type: "text", text }] };
+  if (Array.isArray(result.content)) return { ...result, content: [{ ...result.content[0], type: "text", text }] };
   return result;
 }
 function capShellOutput(result, maxChars = 4500, head = 1200, tail = 2500) {
@@ -2542,9 +2590,97 @@ function capShellOutput(result, maxChars = 4500, head = 1200, tail = 2500) {
   const trimmed = `${text.slice(0, head)}
 
 ... [Pair truncated ${omitted} chars of shell output; narrow your command if more is needed] ...
-
+${diagnostics(text.slice(head, -tail))}
 ${text.slice(-tail)}`;
   return replaceResultText(result, trimmed);
+}
+function diagnostics(middle) {
+  const lines2 = middle.split(/\r?\n/).filter((line) => /\b(?:traceback|fail(?:ed|ure|ures)?|fatal|warning|\w*exception|\w*error|panic|exit code|skipped|ran \d+ tests?)\b/i.test(line));
+  if (!lines2.length) return "";
+  const samples = lines2.length > 6 ? [...lines2.slice(0, 3), ...lines2.slice(-3)] : lines2;
+  return `[Diagnostic excerpts from omitted section: ${samples.length}/${lines2.length}]
+` + samples.map((line) => line.length > 240 ? line.slice(0, 239) + "\u2026" : line).join("\n");
+}
+function sourcePreview(input, text) {
+  if (input?.offset != null || input?.limit != null || text.length < 12e3) return;
+  const file = input?.path ?? input?.filePath ?? input?.file_path;
+  if (!file || !/^Read file .+?, lines 1-\d+\r?\n1: /.test(text)) return;
+  const numbered = text.split(/\r?\n/).slice(1);
+  const source = [];
+  for (const line of numbered) {
+    const prefix = `${source.length + 1}: `;
+    if (!line.startsWith(prefix)) break;
+    source.push(line.slice(prefix.length));
+  }
+  const index = extractOutline(file, source.join("\n"));
+  if (!index) return;
+  return `${text.slice(0, 950)}
+\u2026
+[Returned lines only; use pair_outline for the file index and read(offset, limit) for exact code]
+${index}
+\u2026
+${text.slice(-650)}`;
+}
+function leadPreview(tool, input, text, metadata) {
+  if (tool === "read") return sourcePreview(input, text);
+  if (tool === "shell") {
+    const exit = metadata?.exit;
+    let body = text;
+    if (exit === 0 && text.length > 1200 && /Ran \d+ tests? in [\d.]+s/.test(text) && /^OK\b/m.test(text)) {
+      let count = 0;
+      const reduced = text.replace(/^test_\S+ [^\r\n]*\.\.\. ok\r?\n/gm, () => {
+        count++;
+        return "";
+      });
+      if (count) body = `[${count} passing test lines omitted]
+${reduced}`;
+    }
+    if (body.length > 4500) body = capShellOutput({ content: body }).content;
+    if (body !== text) return `${Number.isInteger(exit) ? `Exit code: ${exit}
+` : ""}${body}`;
+  }
+  if ((tool === "grep" || tool === "glob") && text.length > 4e3) {
+    return `${text.slice(0, 1550)}
+\u2026 [middle omitted; refine the search or expand the result] \u2026
+${text.slice(-850)}`;
+  }
+}
+function outputCache({ capacity = 4e6, entries = 96 } = {}) {
+  const saved = /* @__PURE__ */ new Map();
+  let size = 0;
+  function remove(id) {
+    size -= saved.get(id).text.length;
+    saved.delete(id);
+  }
+  return {
+    clear(sessionID) {
+      for (const [id, entry] of saved) if (sessionID === entry.sessionID) remove(id);
+    },
+    compact({ sessionID, tool, input, result }) {
+      if (Array.isArray(result?.content) && result.content.length !== 1) return result;
+      const text = resultText(result);
+      if (!text || text.length > capacity || entries < 1) return result;
+      const preview = leadPreview(tool, input, text, result.metadata);
+      if (!preview || preview.length + 350 >= text.length) return result;
+      while (saved.size >= entries || size + text.length > capacity) remove(saved.keys().next().value);
+      const id = randomUUID2();
+      saved.set(id, { sessionID, text });
+      size += text.length;
+      const note = result.metadata?.truncated ? " OpenCode also truncated the original." : "";
+      return replaceResultText(result, `[Pair preview: ${tool}, ${text.length} chars.${note} Expand: pair_output(id="${id}")]
+${preview}`);
+    },
+    expand(sessionID, { id, offset = 0, limit = 12e3 }) {
+      const entry = saved.get(id);
+      if (!entry || entry.sessionID !== sessionID) throw new PairError("Output unavailable or expired. Use a focused read or check the original log.");
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= entry.text.length || !Number.isSafeInteger(limit) || limit < 1 || limit > 16e3) throw new PairError("Invalid output offset or limit.");
+      let end = Math.min(offset + limit, entry.text.length);
+      if (end < entry.text.length && /[\uD800-\uDBFF]/.test(entry.text[end - 1])) end++;
+      const next = end < entry.text.length ? `; continue with offset=${end}` : "; end";
+      return `[Pair original ${id}, offset=${offset}${next}]
+${entry.text.slice(offset, end)}`;
+    }
+  };
 }
 function readKey(input) {
   const raw = input?.filePath ?? input?.file_path ?? input?.path;
@@ -2573,7 +2709,7 @@ function dedupeReadResult(cache, sessionID, input, result, minChars = 2e3) {
 }
 
 // plugin.js
-var pairTools = /* @__PURE__ */ new Set(["pair_outline", "pair_run", "pair_batch", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"]);
+var pairTools = /* @__PURE__ */ new Set(["pair_outline", "pair_output", "pair_run", "pair_batch", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"]);
 var delegation = /* @__PURE__ */ new Set(["subagent", "task", "workflow"]);
 var managed = (agent) => agent === workerAgent || agent === reviewerAgent;
 var json = (value) => ({ content: typeof value === "string" ? value : JSON.stringify(value) });
@@ -2604,6 +2740,15 @@ var plugin_default = Plugin.define({
     const fallbacks = /* @__PURE__ */ new Map();
     const reviewCalls = /* @__PURE__ */ new Map();
     const seenReads = /* @__PURE__ */ new Map();
+    const outputs = outputCache();
+    const setEnabled = async (id, enabled) => {
+      const view = await pair.setEnabled(id, enabled);
+      if (!view.enabled) {
+        outputs.clear(id);
+        seenReads.delete(id);
+      }
+      return view;
+    };
     await ctx.agent.transform((editor) => {
       editor.update(reviewerAgent, (agent) => {
         agent.mode = "subagent";
@@ -2786,11 +2931,13 @@ var plugin_default = Plugin.define({
         if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result);
         return;
       }
-      if (event.tool === "read") {
-        const ledger = await pair.state();
-        if (ledger[event.sessionID]?.enabled) {
-          event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result);
-        }
+      if (event.agent === "plan" || event.codemode || !["read", "shell", "grep", "glob"].includes(event.tool)) return;
+      const ledger = await pair.state();
+      if (!ledger[event.sessionID]?.enabled) return;
+      const preview = outputs.compact(event);
+      if (preview !== event.result) event.result = preview;
+      else if (event.tool === "read" && event.input?.offset == null && event.input?.limit == null) {
+        event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result);
       }
     });
     await ctx.permission.hook("evaluate", async (event) => {
@@ -2859,9 +3006,19 @@ var plugin_default = Plugin.define({
         request_id,
         continue_from: string
       }, ["task_key", "files", "objective", "constraints", "acceptance"]);
-      registerTool(editor, "pair_outline", "Local source index for 1\u20136 relative files. Returns selected declarations and line numbers. Read the actual source for behavior; this index can omit symbols.", object({
-        files: { ...files, minItems: 1, maxItems: 6 }
-      }), (input, tool) => pair.outline(input, tool));
+      registerTool(editor, "pair_outline", "Local declaration index for 1\u20136 relative files. Optional query filters signatures by substring before ranking. Read actual source for behavior; this index can omit symbols.", object({
+        files: { ...files, minItems: 1, maxItems: 6 },
+        query: { type: "string", maxLength: 160 }
+      }, ["files"]), (input, tool) => pair.outline(input, tool));
+      registerTool(editor, "pair_output", "Expand a recent Pair preview in this session without rerunning the tool. Use returned offset to continue. This is a snapshot, not current file state.", object({
+        id: string,
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 16e3 }
+      }, ["id"]), async (input, tool) => {
+        const [root, ledger] = await Promise.all([pair.rootSession(tool.sessionID), pair.state()]);
+        pair.assertLead(ledger[tool.sessionID], root, tool.agent);
+        return outputs.expand(tool.sessionID, input);
+      });
       registerTool(editor, "pair_batch", "Run 1\u201312 tasks with after dependencies. Supply shared interfaces once for coupled modules. integration_checks runs named project suites once after all nodes succeed. Check ok and integration separately from individual acceptance.", object({
         batch_id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,32}$" },
         interfaces: string,
@@ -3004,7 +3161,7 @@ ${info.prompts[name]}
 ${sections.join("\n\n")}`;
             }
             if (!["on", "off", "status"].includes(argument)) throw new PairError("Usage: /pair on|off|status|prompts [role]");
-            const view = argument === "status" ? await pair.status(sessionID) : await pair.setEnabled(sessionID, argument === "on");
+            const view = argument === "status" ? await pair.status(sessionID) : await setEnabled(sessionID, argument === "on");
             const work = view.tasks.map((task) => `${task.key}: ${task.status}`).join(", ");
             return `Pair Mode ${view.enabled ? "on" : "off"}. Lead: ${view.lead || "unset"}; Next worker: ${view.worker || "unset"}.${work ? ` Tasks: ${work}.` : ""}`;
           };
@@ -3032,7 +3189,7 @@ ${sections.join("\n\n")}`;
     };
     await ctx.rpc.register(Pair, {
       status: rpc(({ sessionID }) => pair.status(sessionID)),
-      setEnabled: rpc(({ sessionID, enabled }) => pair.setEnabled(sessionID, enabled)),
+      setEnabled: rpc(({ sessionID, enabled }) => setEnabled(sessionID, enabled)),
       settings: rpc(() => pair.preferences()),
       prompts: rpc(({ sessionID }) => pair.prompts(sessionID)),
       save: rpc((input) => pair.save(input))

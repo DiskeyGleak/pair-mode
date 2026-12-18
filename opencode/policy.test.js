@@ -120,8 +120,8 @@ test("symbolMap extracts signatures with line numbers for large source files", a
   writeFileSync(join(directory, "tiny.py"), "def small(): pass\n", "utf8")
   const map = await symbolMap(directory, ["engine.py", "tiny.py"])
   assert.match(map, /engine\.py/)
-  assert.match(map, /L1: Engine/)
-  assert.match(map, /L2: start\(self, port: int\) -> bool/)
+  assert.match(map, /L1: class Engine/)
+  assert.match(map, /L2: Engine.start\(self, port: int\) -> bool/)
   assert.match(map, /L304: helper\(name: str\)/)
   assert.doesNotMatch(map, /tiny\.py/)
   assert.match(extractOutline("app.js", "export async function run(x) {}\nclass Store {}\n"), /L1: run\(x\)/)
@@ -134,6 +134,21 @@ test("symbolMap extracts signatures with line numbers for large source files", a
   const prioritized = extractOutline("big.py", manyHelpers)
   assert.match(prioritized, /PublicEngine/)
   assert.match(prioritized, /run\(self\)/)
+  assert.match(prioritized, /35\/42 detected/)
+  assert.doesNotMatch(prioritized, /_priv_39/)
+  assert.match(extractOutline("big.py", manyHelpers, "_PRIV_39"), /L79: _priv_39/)
+})
+
+test("Python outlines retain multiline APIs, declaring classes, defaults and return types", () => {
+  const source = [
+    "class Router:", "    @staticmethod", "    async def resolve(",
+    "        key: str,  # user key", "        args = ('):', 2),", "    ) -> str | None:",
+    "        return None", "def lookup(", "    key, *, fallback=None", ") -> bool:", "    pass",
+  ].join("\n")
+  const map = extractOutline("router.py", source)
+  assert.match(map, /L3: Router\.resolve\( key: str, args = \('\):', 2\), \) -> str \| None/)
+  assert.match(map, /L8: lookup\( key, \*, fallback=None \) -> bool/)
+  assert.doesNotMatch(map, /user key/)
 })
 
 test("python-tests auto-discovers sibling and declared test files even when checks only lists python-syntax", (t) => {

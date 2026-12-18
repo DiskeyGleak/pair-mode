@@ -1272,7 +1272,7 @@ export function coordinator(ctx) {
     const paths = fileScope(root.location.directory, input.files)
     await allowRead(tool, paths)
     const files = await Promise.all(input.files.map(async (file) => {
-      const map = await symbolMap(root.location.directory, [file], { minimum: 0 })
+      const map = await symbolMap(root.location.directory, [file], { minimum: 0, query: input.query?.trim() })
       return map || `${file}: no index available; use read or grep.`
     }))
     return files.join("\n\n")

@@ -70,7 +70,15 @@ Use OpenCode's **Plan** agent for planning. Switch to an implementation agent to
 
 ### Keeping the Lead informed
 
-`pair_outline({files: ["src/producer.py", "src/consumer.py"]})` uses local pattern matching to list selected declarations with source line numbers. No model summarizes the code. The Lead should follow the relevant definitions, callers, and tests with ordinary `read` and `grep`. The index is a navigation aid: it can omit decorators, multiline signatures, private functions, and dynamic definitions. It accepts 1–6 relative paths, checks read permission, and skips files larger than 256 KiB. It does not shorten normal source reads.
+`pair_outline({files: ["src/producer.py", "src/consumer.py"]})` uses local pattern matching to list selected declarations with source line numbers. No model summarizes the code. It recognizes common multiline Python signatures and labels methods with their class. Use `query: "resolve"` to filter by a case-insensitive substring before selecting up to 35 declarations per file. Counts describe detected declarations. The index can omit decorators, nested functions, unusual syntax and dynamic definitions. It accepts 1–6 relative paths, checks read permission, and skips files larger than 256 KiB. Confirm behavior by reading the actual source, callers and tests.
+
+#### Lead tool previews
+
+With Pair enabled, the Lead gets a marked preview for large plain-text results when it saves space:
+
+- Broad code reads of 12,000+ characters show the beginning, selected declarations and the end. The preview indexes only the returned lines. Use `pair_outline` for declarations beyond OpenCode's read limit. Set `offset` or `limit` on `read` for the exact current source. Documents and mixed media are excluded from preview compression.
+- Shell output over 4,500 characters keeps the beginning, end and a sample of diagnostic lines from the middle. Verbose successful `unittest` reports can omit repetitive `... ok` lines. Search results over 4,000 characters show the beginning and end. Previews can omit important details.
+- `pair_output({id: "..."})` retrieves the original result in pages without rerunning the command. Use the `offset` supplied by the preceding page, or set `limit` (up to 16,000 UTF-16 code units). This is a snapshot of what OpenCode returned; it cannot recover text already omitted by OpenCode. Only the originating Lead session can expand it. Storage is in memory (96 results or four million characters per plugin instance); older entries expire on eviction, disabling Pair or plugin reload. Do not repeat a side effect to recreate an expired result.
 
 Keep stable API names, invariants and test commands in `.pair/context.md`. Put decisions specific to one milestone in `pair_batch.interfaces`. Pair includes that text in every task contract, reviewer brief and request fingerprint. Existing code remains authoritative: a worker should flag a conflict rather than invent a compatible-looking name. Use `after` to sequence work that needs the producer's actual source, and list that source under `inputs` so changes invalidate verification.
 
