@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { createReadStream, existsSync } from "node:fs"
 import { spawn } from "node:child_process"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, join, relative, resolve } from "node:path"
 import { brief, fileScope, PairError, taskKey } from "./policy.js"
 
 const isPythonTestFile = (file) => /(?:^|[\\/])(?:test_[^\\/]+|[^\\/]+_test)\.py$/i.test(file)
@@ -29,7 +29,29 @@ export function discoverPythonTests(directory, files, { includePending = false }
   return [...found]
 }
 
-export function checkVector(name, catalog, files, directory, { includePending = false } = {}) {
+// Only subtract whole modules run by an equivalent unittest command in this
+// verification. Discovery, selectors, filters and other runners stay untouched.
+function uncoveredTests(tests, catalog, checks, directory) {
+  const base = catalog.get("python-tests")
+  const covered = new Set()
+  for (const name of checks) {
+    if (name === "python-tests") continue
+    const cmd = catalog.get(name)
+    if (!cmd || cmd.length <= base.length) continue
+    if (cmd[0] !== base[0] && (!directory || !/[\\/]/.test(cmd[0]) || !/[\\/]/.test(base[0]) ||
+        relative(resolve(directory, cmd[0]), resolve(directory, base[0])) !== "")) continue
+    if (!base.slice(1).every((part, i) => cmd[i + 1] === part)) continue
+    const targets = cmd.slice(base.length)
+    if (targets.some((arg) => arg.startsWith("-") || arg === "discover")) continue
+    for (const arg of targets) {
+      if (arg.endsWith(".py")) covered.add(arg.replaceAll("\\", "/").replace(/^\.\//, ""))
+      else if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(arg)) covered.add(arg.replaceAll(".", "/") + ".py")
+    }
+  }
+  return tests.filter((name) => !covered.has(name.replaceAll("\\", "/").replace(/^\.\//, "")))
+}
+
+export function checkVector(name, catalog, files, directory, { includePending = false, checks = [] } = {}) {
   const argv = catalog.get(name)
   if (!argv) return argv
   if (name === "python-syntax") {
@@ -38,7 +60,7 @@ export function checkVector(name, catalog, files, directory, { includePending = 
     return [...argv, ...python]
   }
   if (name === "python-tests") {
-    const tests = discoverPythonTests(directory, files, { includePending })
+    const tests = uncoveredTests(discoverPythonTests(directory, files, { includePending }), catalog, checks, directory)
     if (!tests.length) return null
     return [...argv, ...tests]
   }
@@ -111,12 +133,12 @@ export function contract(input, directory, catalog, checkFor = {}, defaultReview
       selected.push(name)
     }
     if (catalog.has("python-tests") && !selected.includes("python-tests") &&
-        discoverPythonTests(directory, files, { includePending: true }).length) {
+        checkVector("python-tests", catalog, files, directory, { includePending: true, checks: selected })) {
       selected.push("python-tests")
     }
     if (selected.length > 8) throw new PairError("Choose up to eight named checks explicitly for this scope.")
   }
-  const checkConfig = digest(selected.map((name) => checkVector(name, catalog, files, directory, { includePending: true })))
+  const checkConfig = digest(selected.map((name) => checkVector(name, catalog, files, directory, { includePending: true, checks: selected })))
   const fingerprint = digest({ key, paths, readPaths, checks: selected, checkConfig, spec, review })
   return { spec, fields: { key, files, paths, inputs, readPaths, checks: selected, checkConfig, request, fingerprint, review } }
 }

@@ -69,7 +69,7 @@ export function extractOutline(file, text) {
   return `${file} (${lines.length} lines):\n${selected.map((item) => item.text).join("\n")}`
 }
 
-export async function symbolMap(directory, files) {
+export async function symbolMap(directory, files, { minimum = MIN_BYTES } = {}) {
   if (!files?.length) return ""
   const sections = []
   let total = 0
@@ -80,7 +80,7 @@ export async function symbolMap(directory, files) {
       const [path] = fileScope(directory, [file])
       handle = await open(path, "r")
       const { size } = await handle.stat()
-      if (size < MIN_BYTES || size > MAX_BYTES) continue
+      if (size < minimum || size > MAX_BYTES) continue
       const buffer = Buffer.alloc(size)
       const { bytesRead } = await handle.read(buffer)
       if (bytesRead !== size || buffer.includes(0)) continue

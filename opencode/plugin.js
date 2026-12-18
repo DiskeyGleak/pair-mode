@@ -8,9 +8,9 @@ import {
 } from "./policy.js"
 import { leadPrompt, reviewerPromptText, workerPrompt } from "./prompts.js"
 import { object, Pair, string } from "./rpc.js"
-import { capShellOutput, dedupeReadResult } from "./shaping.js"
+import { capShellOutput, dedupeReadResult, resultText } from "./shaping.js"
 
-const pairTools = new Set(["pair_run", "pair_batch", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"])
+const pairTools = new Set(["pair_outline", "pair_run", "pair_batch", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"])
 const delegation = new Set(["subagent", "task", "workflow"])
 const managed = (agent) => agent === workerAgent || agent === reviewerAgent
 const json = (value) => ({ content: typeof value === "string" ? value : JSON.stringify(value) })
@@ -197,6 +197,16 @@ export default Plugin.define({
         if (event.status === "completed") await pair.fallbackApplied(event.sessionID, grant.taskID, grant.attempts)
       }
       if (event.status !== "completed" || !event.result) return
+      if (event.tool === "pair_batch" || event.tool === "pair_accept") {
+        // Never interrupt an incomplete/yielded batch. Queue a checkpoint at
+        // a clean milestone even if the Lead has more work before going idle.
+        let report
+        try { report = JSON.parse(resultText(event.result)) } catch { return }
+        if (report?.contextHint && (event.tool === "pair_accept" || report.ok === true)) {
+          await pair.maybeCompactLead(event.sessionID)
+        }
+        return
+      }
       if (event.agent === workerAgent) {
         if (event.tool === "shell") event.result = capShellOutput(event.result)
         else if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result)
@@ -273,8 +283,12 @@ export default Plugin.define({
         after: { type: "array", items: task_key, maxItems: 12 },
         request_id, continue_from: string,
       }, ["task_key", "files", "objective", "constraints", "acceptance"])
-      registerTool(editor, "pair_batch", "Execute a dependency DAG of 1–12 scoped tasks in one Lead turn. Runs independent tasks in parallel, chains dependent tasks on warm workers, runs checks & bounded repairs, auto-accepts passing tasks (default true), and returns a compact milestone summary.", object({
+      registerTool(editor, "pair_outline", "Local source index for 1–6 relative files. Returns selected declarations and line numbers. Read the actual source for behavior; this index can omit symbols.", object({
+        files: { ...files, minItems: 1, maxItems: 6 },
+      }), (input, tool) => pair.outline(input, tool))
+      registerTool(editor, "pair_batch", "Run 1–12 tasks with after dependencies. Supply shared interfaces once for coupled modules. integration_checks runs named project suites once after all nodes succeed. Check ok and integration separately from individual acceptance.", object({
         batch_id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,32}$" },
+        interfaces: string, integration_checks: checks,
         auto_accept: { type: "boolean" },
         stop_on_failure: { type: "boolean" },
         tasks: { type: "array", items: batchTask, minItems: 1, maxItems: 12 },

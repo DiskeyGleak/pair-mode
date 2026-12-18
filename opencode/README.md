@@ -68,6 +68,33 @@ Use OpenCode's **Plan** agent for planning. Switch to an implementation agent to
 4. `pair_result` takes `task_id` or `request_id`; `detail: true` expands the diff and adds inputs, elapsed time, reviewer usage and acceptance evidence. `pair_status` defaults to outstanding work and capacity; `detail: true` includes usage, first-pass counts, fixes and reviews. Reviewers consume slots and count toward usage, not implementation totals. Use `pair_verify` for stale receipts. It does not start automatic repairs.
 5. Inspect the actual diff, including untracked files, and run any additional integrated checks. `pair_accept` requires `task_id`, the reviewed `revision` from the receipt, and `evidence` describing the observed changes and results. A changed input or output, overlapping active writer, blocker or failed named check prevents acceptance. Reverify and review again after changes. Older tasks without a revision need `pair_verify` first. With no named checks, a manual acceptance remains labelled **unverified**.
 
+### Keeping the Lead informed
+
+`pair_outline({files: ["src/producer.py", "src/consumer.py"]})` uses local pattern matching to list selected declarations with source line numbers. No model summarizes the code. The Lead should follow the relevant definitions, callers, and tests with ordinary `read` and `grep`. The index is a navigation aid: it can omit decorators, multiline signatures, private functions, and dynamic definitions. It accepts 1–6 relative paths, checks read permission, and skips files larger than 256 KiB. It does not shorten normal source reads.
+
+Keep stable API names, invariants and test commands in `.pair/context.md`. Put decisions specific to one milestone in `pair_batch.interfaces`. Pair includes that text in every task contract, reviewer brief and request fingerprint. Existing code remains authoritative: a worker should flag a conflict rather than invent a compatible-looking name. Use `after` to sequence work that needs the producer's actual source, and list that source under `inputs` so changes invalidate verification.
+
+```json
+{
+  "batch_id": "lookup-1",
+  "interfaces": "catalog.lookup(key: str) returns Item or None. UI calls lookup('missing') and displays 'Not found' for None. Catalog owns lookup, UI owns the call and integration test.",
+  "integration_checks": ["unit"],
+  "tasks": [
+    {
+      "task_key": "catalog", "files": ["catalog.py", "test_catalog.py"],
+      "objective": "Implement lookup", "constraints": "Reuse Item", "acceptance": "Known and missing keys are tested"
+    },
+    {
+      "task_key": "ui", "after": ["catalog"], "inputs": ["catalog.py"],
+      "files": ["ui.py", "test_ui.py"], "objective": "Wire lookup into search",
+      "constraints": "Keep the current UI", "acceptance": "Exercise a missing key through the real catalog"
+    }
+  ]
+}
+```
+
+`integration_checks` is optional. Select a registered project suite (here `unit`), separate from the per-file checks. Once all nodes succeed, Pair runs the selected commands sequentially on the combined workspace, stopping on failure. The batch `ok` flag requires every task to be accepted and any requested integration suite to pass. Individual task receipts remain available when integration fails. A blocked, skipped, failed or stale suite requires attention. Changes during the suite are detected for declared files and inputs only. A successful command returns its name, exit code and duration; a failing command also includes a bounded output tail. Use a focused rerun for full diagnostics.
+
 ### Independent review, efficiency guardrails, and quick changes
 
 `defaultReview` defaults to `"lead"`: the Lead inspects the returned diff (up to 6,000 characters in compact receipts, 24,000 with `detail`), makes small direct tweaks when cheaper than another worker round-trip, and accepts via `pair_accept(task_id, revision, evidence)` or `pair_accept(task_id, evidence, verify=true)`. If a finished diff looks unexpectedly tricky, the Lead can escalate it on demand via `pair_verify(task_id, review="independent")`.
@@ -78,10 +105,10 @@ Use OpenCode's **Plan** agent for planning. Switch to an implementation agent to
 - **One-shot DAG batch (`pair_batch`):** Accepts 1–12 tasks with `after` dependencies in a single Lead turn. Runs independent tasks in parallel (automatically serializing overlapping files), chains dependent tasks onto warm workers when context is lean, runs checks and bounded repairs, skips dependents of failed/stale tasks, and returns a compact milestone summary. Smart auto-acceptance (`auto_accept: true` default) requires a non-empty diff, fresh (non-stale) files, and either a passing behavioral check (never `python-syntax` alone), a passing independent review, or a docs/config-only diff; everything else lands in `needsAttention`.
 - **Responsive waiting:** If you send a message while Lead is waiting inside `pair_batch`, `pair_run`, `pair_quick_fix`, or `pair_wait`, the tool yields immediately (`yieldedForUser: true`) so Lead can answer you right away while workers keep running in the background and automatically wake Lead when finished.
 - **Shared worker orientation (`.pair/context.md`):** The Lead maintains `.pair/context.md` describing project purpose, module map, invariants, and test commands (no artificial char cap). Pair snapshots and injects it into every Worker and Reviewer system prompt so KV-cache is shared across workers without mutating active sessions.
-- **Batch acceptance & 230K Lead auto-compaction:** `pair_accept` accepts either a single task or a `tasks` array in one call. Pair reads OpenCode's actual measured token count (`window.measured`) and automatically compacts the Lead session when idle once context reaches 230K tokens, preserving architectural decisions, stage, accepted work, and test results.
+- **Batch acceptance & 230K Lead auto-compaction:** `pair_accept` accepts either a single task or a `tasks` array. At a successful batch, an acceptance or idle, Pair checks the last measured input in the active context, including cache reads and writes. It can queue a summary at 230K tokens when no Pair claims are active. This threshold is a checkpoint, not a hard window cap. Failed requests, pre-compaction usage and JSON size do not trigger compaction. With missing usage, Pair skips automatic compaction and starts fresh workers instead of assuming a small context.
 
 **Worker & Lead efficiency features:**
-- **Auto-discovered Python behavioral tests (`python-tests`):** When `python` is configured, Pair automatically discovers sibling `test_<module>.py` / `tests/test_<module>.py` files and declared test files in `files`—even when `checks` is empty or only lists `python-syntax`.
+- **Auto-discovered Python behavioral tests (`python-tests`):** When `python` is configured, empty `checks` or `["python-syntax"]` add mapped checks and discover sibling `test_<module>.py` / `tests/test_<module>.py` and declared tests. Within that verification, Pair omits a discovered whole module already covered by a named `python -B -m unittest -q` check with the same interpreter. Other runners, filtered tests, discovery, different flags and different interpreters remain independent. No passing result is reused across revisions or in place of a final integration suite.
 - **Per-task effort override:** Workers use your configured worker variant as-is (e.g. `#max`), with optional per-task override via `effort: "low" | "medium" | "high" | "max"`.
 - **Auto-compaction before repairs:** If a worker's active context exceeds ~120K tokens before a repair round, Pair runs `session.compact` first so fixes run in a lean context.
 - **Warm worker continuation:** Pass `continue_from: "<prior task_id>"` on `pair_run`/`pair_delegate` to reuse a finished, lean (<100K tokens) worker session on sequential tasks editing the same files, with automatic fallback to a fresh worker if ineligible.
@@ -109,7 +136,7 @@ Optional plugin settings for a specific location:
 }
 ```
 
-`context` supplies up to 1,200 characters of shared project conventions to fresh workers and reviewers. `checkFor` maps basenames, including their `test_` counterparts, to registered commands. `python` (also available globally) enables an isolated, non-executing `python-syntax` compile check of the declared `.py` files. Explicit nonempty `checks` replace these defaults.
+`context` supplies up to 1,200 characters of shared project conventions to fresh workers and reviewers. `checkFor` maps basenames, including their `test_` counterparts, to registered commands. `python` (also available globally) enables an isolated, non-executing `python-syntax` compile check of the declared `.py` files. Explicit checks other than `python-syntax` alone replace the defaults.
 
 Configure `options.checks` in the plugin entry, using commands appropriate to the workspace. Each name maps to a fixed executable and literal arguments. Pair asks OpenCode to evaluate the Lead's `shell` permission on the command, then starts the process directly in the task directory without a shell. This is not the native shell tool or its command scanner. On Windows use an executable, not a `.cmd` shim. The direct process has a two-minute timeout. Use non-interactive checks that don't modify the working files. The check arguments can be included in a fix brief; keep credentials out of them.
 
@@ -119,4 +146,4 @@ Pair checks writes through the model's file tools. It is not a filesystem sandbo
 
 ## Development
 
-Targets OpenCode V2, using plugin SDK **2.5.0**. Run `node --test` with Node 24 and Python 3 available as `python`. Run `npm install` then `npm run build` to rebuild both Desktop and server. Edit `plugin.js` and its modules, not the generated `server.js`. For server-only changes run `npm run build:server`. The bundled server avoids stale imported modules when OpenCode reloads the plugin.
+Targets OpenCode V2.6. Run `node --test` with Node 24 and Python 3 available as `python`. Edit `plugin.js` and its modules, then run `npm install` and `npm run build:server` to regenerate `server.js`. The Desktop UI is loaded from `gui/plugin.toml`. The bundled server avoids stale imported modules when OpenCode reloads the plugin.

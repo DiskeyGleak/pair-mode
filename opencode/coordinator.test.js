@@ -6,6 +6,7 @@ import test from "node:test"
 import { claimed, coordinator } from "./coordinator.js"
 import { fileKey } from "./policy.js"
 import { leadPrompt } from "./prompts.js"
+import { lastInputUsage } from "./context.js"
 
 const request = {
   request_id: "one", task_key: "example", files: ["answer.txt"], inputs: ["input.txt"],
@@ -535,12 +536,15 @@ test("worker keeps configured max variant by default and honors explicit per-tas
   ctx.session.wait = ({ sessionID }) => { lowSeen.push(children.get(sessionID).model.variant); write("42"); finish(sessionID) }
   await pair.quick({ file: "answer.txt", task_key: "tiny", spec: "Quick edit", effort: "low" }, tool())
   assert.deepEqual(lowSeen, ["low"])
+  await pair.save({ ...await pair.prefs(), worker: "p/worker#high" })
+  await pair.quick({ file: "answer.txt", task_key: "explicit-max", spec: "Check answer", effort: "max" }, tool())
+  assert.deepEqual(lowSeen, ["low", "max"])
 })
 
 test("auto-compacts bloated worker context before repair and refreshes previousIdle", async (t) => {
-  const { pair, ctx, children, write, finish } = await fixture(t)
+  const { pair, ctx, children, write, prompts } = await fixture(t)
   let compacted = 0
-  ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "x".repeat(500_000) }] }]
+  ctx.session.context = () => [{ type: "assistant", content: [], tokens: { input: 100, cache: { read: 120_000 } } }]
   ctx.session.compact = ({ sessionID }) => {
     compacted++
     children.get(sessionID).time.busy = 900
@@ -552,6 +556,9 @@ test("auto-compacts bloated worker context before repair and refreshes previousI
   assert.equal(compacted, 0)
   await pair.launch({ task_id: done.id, spec: "Fix to 42" }, tool(), true)
   assert.equal(compacted, 1)
+  assert.match(prompts.at(-1).text, /Acceptance: Contains 42/)
+  assert.match(prompts.at(-1).text, /Exact writable files: \["answer.txt"\]/)
+  assert.match(prompts.at(-1).text, /Fix to 42/)
   write("42")
   const [fixed] = (await pair.join({ task_id: done.id }, tool())).tasks
   assert.equal(fixed.status, "review")
@@ -560,8 +567,8 @@ test("auto-compacts bloated worker context before repair and refreshes previousI
 
 test("warm worker continuation reuses lean session without double-counting usage, and falls back when bloated", async (t) => {
   const { pair, ctx, children, prompts, write, finish } = await fixture(t)
-  let activeContextChars = 50_000
-  ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "x".repeat(activeContextChars) }] }]
+  let activeTokens = 50_000
+  ctx.session.context = () => [{ type: "assistant", content: [], tokens: { input: activeTokens } }]
   ctx.session.wait = ({ sessionID }) => {
     const child = children.get(sessionID)
     child.cost = (child.cost ?? 0) + 0.05
@@ -582,8 +589,8 @@ test("warm worker continuation reuses lean session without double-counting usage
   assert.equal(view.usage.workers.cost, 0.1)
   await pair.accept("sesA", "build", { task_id: second.id, revision: second.revision, evidence })
 
-  // Bloated session (>400K chars): cleanly falls back to a fresh session
-  activeContextChars = 450_000
+  // Bloated session: cleanly falls back to a fresh session
+  activeTokens = 105_000
   const third = await pair.run({ ...request, request_id: "three", task_key: "third", continue_from: second.id }, tool())
   assert.equal(third.continuedFrom, undefined)
   assert.notEqual(prompts[2].sessionID, prompts[0].sessionID)
@@ -652,7 +659,7 @@ test("pair_batch executes a dependency DAG in one call, serializes overlapping f
     checks: { ok: [process.execPath, "--version"] },
   })
   const order = []
-  ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "lean context" }] }]
+  ctx.session.context = () => [{ type: "assistant", content: [], tokens: { input: 1000 } }]
   ctx.session.wait = ({ sessionID }) => {
     const lastPrompt = prompts.findLast((p) => p.sessionID === sessionID)
     const name = lastPrompt.text.match(/task ([a-z0-9-]+)|contract "([a-z0-9-]+)"/)?.[1] ?? lastPrompt.text.match(/contract "([a-z0-9-]+)"/)?.[1]
@@ -739,6 +746,112 @@ test("batch pair_accept surfaces contextHint at 230K measured tokens and maybeCo
   assert.match(res.contextHint, /~235K tokens/)
   assert.equal(await pair.maybeCompactLead("sesA"), true)
   assert.equal(compacted, 1)
+})
+
+test("native active messages use only the last successful input in the current epoch", () => {
+  const messages = [
+    { type: "assistant", tokens: { input: 900000 } },
+    { type: "assistant", id: "last", tokens: { input: 100, cache: { read: 229890, write: 10 }, output: 10000 } },
+    { type: "assistant", finish: "error", tokens: { input: 900000 } },
+    { type: "synthetic", text: "x".repeat(1200000) }, { type: "idle" },
+  ]
+  assert.deepEqual(lastInputUsage(messages), { tokens: 230000, step: "last" })
+  messages.push({ type: "compaction", status: "completed", tokens: { input: 320000 } })
+  assert.equal(lastInputUsage(messages), undefined)
+  messages.push({ type: "assistant", tokens: { input: 14000 } })
+  assert.equal(lastInputUsage(messages).tokens, 14000)
+  assert.equal(lastInputUsage([{ type: "assistant", content: "x".repeat(1200000) }]), undefined)
+  assert.equal(lastInputUsage({ estimatedTotal: 901000 }), undefined)
+})
+
+test("Lead compaction skips active tasks and large logs, only queues once per measured step", async (t) => {
+  const { ctx, pair, finish } = await fixture(t)
+  let count = 0
+  ctx.session.compact = () => { count++ }
+  const step = { type: "assistant", id: "a", tokens: { input: 209231 }, content: [{ type: "text", text: "x".repeat(1400000) }] }
+  ctx.session.context = () => ({ data: [step] })
+  assert.equal(await pair.maybeCompactLead("sesA"), false)
+  const job = await pair.launch(request, tool(), false)
+  step.tokens.input = 230000
+  assert.equal(await pair.maybeCompactLead("sesA"), false)
+  finish(job.id)
+  await pair.status("sesA")
+  await Promise.all([pair.maybeCompactLead("sesA"), pair.maybeCompactLead("sesA")])
+  assert.equal(await pair.maybeCompactLead("sesA"), false)
+  assert.equal(count, 1)
+  step.id = "b"
+  assert.equal(await pair.maybeCompactLead("sesA"), true)
+})
+
+test("Lead outline requires read access and returns local signatures without worker calls", async (t) => {
+  const { pair, prompts, permissions, write, ctx } = await fixture(t)
+  write("def submit(goal):\n    return 'private body'\n", "commands.py")
+  const text = await pair.outline({ files: ["commands.py", "missing.py"] }, tool())
+  assert.match(text, /L1: submit\(goal\)/)
+  assert.match(text, /missing.py: no index/)
+  assert.doesNotMatch(text, /private body/)
+  assert.equal(permissions.at(-1).action, "read")
+  assert.equal(prompts.length, 0)
+  ctx.permission.assert = () => { throw new Error("denied") }
+  await assert.rejects(pair.outline({ files: ["commands.py"] }, tool()), /denied/)
+  await assert.rejects(pair.outline({ files: ["../commands.py"] }, tool()), /outside/)
+})
+
+test("batch shares one interface, checks real wiring once and reports failure separately from component success", async (t) => {
+  const { pair, ctx, prompts, write, finish, permissions } = await fixture(t, {
+    checks: {
+      local: [process.execPath, "--version"],
+      combined: [process.execPath, "-e", "const fs=require('fs'); if(fs.readFileSync('a.txt','utf8')!==fs.readFileSync('b.txt','utf8')){console.error('interface mismatch');process.exit(1)}"],
+    },
+  })
+  let wrong = true
+  ctx.session.wait = ({ sessionID }) => {
+    const first = prompts.find((p) => p.sessionID === sessionID).text.includes("task producer:")
+    write(!first && wrong ? "41" : "42", first ? "a.txt" : "b.txt")
+    finish(sessionID)
+  }
+  const input = {
+    batch_id: "api", interfaces: "Producer returns decimal 42; consumer preserves the exact string.",
+    integration_checks: ["combined"],
+    tasks: [
+      { ...request, task_key: "producer", files: ["a.txt"], inputs: [], checks: ["local"] },
+      { ...request, task_key: "consumer", files: ["b.txt"], inputs: ["a.txt"], after: ["producer"], checks: ["local"] },
+    ],
+  }
+  await assert.rejects(pair.batch({ ...input, integration_checks: ["unknown"] }, tool()), /integration_checks/)
+  assert.equal(prompts.length, 0)
+  const failed = await pair.batch(input, tool())
+  assert.equal(failed.ok, false)
+  assert.equal(failed.integration.state, "failed")
+  assert.match(failed.integration.results[0].output, /interface mismatch/)
+  assert.equal(failed.totals.accepted, 2)
+  assert.ok(prompts.every((p) => p.text.includes(input.interfaces)))
+  assert.equal(permissions.filter((p) => p.action === "shell").length, 3)
+  assert.equal((await pair.status("sesA")).pending, 0)
+  const changed = await pair.batch({ ...input, interfaces: "A different interface" }, tool())
+  assert.equal(changed.integration.state, "skipped")
+  assert.match(changed.needsAttention[0].error, /different contract/)
+  wrong = false
+  write("reset", "a.txt")
+  const passed = await pair.batch({ ...input, batch_id: "api2" }, tool())
+  assert.equal(passed.integration.state, "passed")
+  assert.equal(passed.ok, true)
+})
+
+test("final integration check detects external changes and always releases file claims", async (t) => {
+  const { pair, ctx, directory, write, finish } = await fixture(t, {
+    checks: { combined: [process.execPath, "--version"] },
+  })
+  ctx.session.wait = ({ sessionID }) => { write("42"); finish(sessionID) }
+  ctx.permission.assert = async ({ action }) => {
+    if (action !== "shell") return
+    assert.ok(claimed(await pair.state(), fileKey(directory, "answer.txt")))
+    write("external edit")
+  }
+  const out = await pair.batch({ tasks: [request], integration_checks: ["combined"] }, tool())
+  assert.equal(out.integration.state, "stale")
+  assert.equal(out.ok, false)
+  assert.equal(claimed(await pair.state(), fileKey(directory, "answer.txt")), undefined)
 })
 
 test("pair.prompts returns exact active system prompts for all three roles", async (t) => {
@@ -835,6 +948,8 @@ test("pair_batch blocks auto-accept on empty diff, unverified/syntax-only code, 
   }, tool())
   assert.equal(replayRun.totals.skipped, 1)
   assert.equal(replayRun.skipped[0].key, "dep")
+  assert.equal(replayRun.totals.accepted, 0)
+  assert.equal(replayRun.needsAttention[0].verification, "stale")
 
   // 4. auto_accept=false skips a sequential overlapping task instead of staling the prior unaccepted task
   ctx.session.wait = ({ sessionID }) => {

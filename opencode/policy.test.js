@@ -6,7 +6,7 @@ import test from "node:test"
 import { editInput, exactReplacement, fileKey, fileScope, isThirdPartyPath, leadFiles, leadPatchInput, modelRef, resolveWorkerRoute, sameRoute, settings, workerPatchFiles } from "./policy.js"
 import { appendResultNote, capShellOutput, dedupeReadResult } from "./shaping.js"
 import { extractOutline, symbolMap } from "./symbols.js"
-import { commands, contract, discoverPythonTests } from "./contract.js"
+import { checkVector, commands, contract, discoverPythonTests } from "./contract.js"
 
 test("OpenCode's implicit default variant does not mask a real route change", () => {
   const model = { providerID: "test", id: "worker", enabled: true, capabilities: { tools: true }, variants: [{ id: "high" }] }
@@ -152,4 +152,28 @@ test("python-tests auto-discovers sibling and declared test files even when chec
     checks: ["python-syntax"],
   }, directory, catalog)
   assert.deepEqual(planned.fields.checks, ["python-syntax", "python-tests"])
+})
+
+test("deduplicate only whole Python test modules under equivalent commands for this task", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "opencode-pair-checks-"))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const python = join(directory, "bin", "python")
+  const base = ["bin/python", "-B", "-m", "unittest", "-q"]
+  const catalog = commands({ python, checks: {
+    mapped: [...base, "test_parser", "test_cli.py"],
+    partial: [...base, "test_parser.Case"],
+    filtered: [...base, "-k", "happy", "test_parser"],
+    discovery: [...base, "discover"],
+    other: ["another/python", ...base.slice(1), "test_parser"],
+    flags: ["bin/python", "-m", "unittest", "-q", "test_parser"],
+  } })
+  const input = { task_key: "parser", spec: "Update parser", files: ["parser.py", "test_parser.py", "test_cli.py"] }
+  const plan = contract(input, directory, catalog, { "parser.py": "mapped" })
+  assert.deepEqual(plan.fields.checks, ["python-syntax", "mapped"])
+  const files = [...input.files, "test_extra.py"]
+  const partial = contract({ ...input, files }, directory, catalog, { "parser.py": "mapped" })
+  assert.deepEqual(partial.fields.checks, ["python-syntax", "mapped", "python-tests"])
+  const vector = (check) => checkVector("python-tests", catalog, files, directory, { includePending: true, checks: [check] })
+  assert.deepEqual(vector("mapped"), [python, ...base.slice(1), "test_extra.py"])
+  for (const name of ["partial", "filtered", "discovery", "other", "flags"]) assert.ok(vector(name).includes("test_parser.py"))
 })

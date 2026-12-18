@@ -11,6 +11,7 @@ import { checkVector, commands, contract, digest, revisions, runCheck } from "./
 import { capture, captureReview, changes, forget, originalBrief, requiresReview, reviewDelta } from "./changes.js"
 import { leadPrompt, reviewerPromptText, workerPrompt } from "./prompts.js"
 import { symbolMap } from "./symbols.js"
+import { lastInputUsage } from "./context.js"
 
 const ledgerKey = "sessions-v1"
 // Hot reload can leave an executor from the previous registration in flight.
@@ -165,7 +166,7 @@ function hasBehavioralCheck(receipt) {
 export function coordinator(ctx) {
   const project = Object.entries(ctx.options?.projects ?? {}).find(([path]) => sameDirectory(path, ctx.location.directory))?.[1]
   const catalog = commands({ ...ctx.options, ...project, checks: { ...ctx.options?.checks, ...project?.checks } })
-  const vector = (task, name, opts) => checkVector(name, catalog, task.files, task.directory, opts)
+  const vector = (task, name, opts) => checkVector(name, catalog, task.files, task.directory, { ...opts, checks: task.checks })
   const prefsKey = `settings-v1:${ctx.location.directory}`
   const state = async () => (await ctx.storage.get(ledgerKey)) ?? {}
   const prefs = async () => {
@@ -265,32 +266,31 @@ export function coordinator(ctx) {
   const session = async (id) => data(await ctx.session.get({ sessionID: id }))
   const models = async () => data(await ctx.model.list({ types: ["chat"] }))
 
-  async function contextTokens(sessionID) {
-    if (!ctx.session.context) return 0
+  async function contextUsage(sessionID) {
+    if (!ctx.session.context) return undefined
     try {
-      const info = data(await ctx.session.context({ sessionID }))
-      if (!info) return 0
-      if (typeof info?.window?.measured === "number" && info.window.measured > 0) return info.window.measured
-      if (typeof info?.estimatedTotal === "number" && info.estimatedTotal > 0) return info.estimatedTotal
-      if (info?.cache?.last) {
-        const last = (info.cache.last.input ?? 0) + (info.cache.last.cacheRead ?? 0) + (info.cache.last.cacheWrite ?? 0)
-        if (last > 0) return last
-      }
-      if (Array.isArray(info)) return Math.round(JSON.stringify(info).length / 4)
-      return 0
-    } catch { return 0 }
+      return lastInputUsage(data(await ctx.session.context({ sessionID })))
+    } catch { return undefined }
   }
 
   const compactingLeads = new Set()
+  const lastCompact = new Map()
   async function maybeCompactLead(sessionID) {
     if (!ctx.session.compact || compactingLeads.has(sessionID)) return false
-    const root = (await state())[sessionID]
-    if (!root?.enabled || root.tasks.some(reserved)) return false
-    const tokens = await contextTokens(sessionID)
-    if (tokens < leadCompactTokens) return false
     compactingLeads.add(sessionID)
     try {
+      const root = (await state())[sessionID]
+      if (!root?.enabled || root.tasks.some(reserved)) return false
+      const usage = await contextUsage(sessionID)
+      if (!usage || usage.tokens < leadCompactTokens) return false
+      if (usage.step != null && lastCompact.get(sessionID) === usage.step) return false
+      const current = (await state())[sessionID]
+      if (!current?.enabled || current.tasks.some(reserved)) return false
       await ctx.session.compact({ sessionID })
+      if (usage.step != null) {
+        if (lastCompact.size >= 128) lastCompact.delete(lastCompact.keys().next().value)
+        lastCompact.set(sessionID, usage.step)
+      }
       return true
     } catch {
       return false
@@ -522,8 +522,8 @@ export function coordinator(ctx) {
     if (fix && input.review !== undefined && !["lead", "auto", "independent"].includes(input.review)) {
       throw new PairError("Invalid review policy.")
     }
-    if (input.effort !== undefined && !["auto", "low", "medium", "high"].includes(input.effort)) {
-      throw new PairError("Invalid effort level. Use auto, low, medium, or high.")
+    if (input.effort !== undefined && !["auto", "low", "medium", "high", "max"].includes(input.effort)) {
+      throw new PairError("Invalid effort level. Use auto, low, medium, high or max.")
     }
     const replay = (tasks) => {
       if (!plan?.fields.request) return
@@ -543,12 +543,12 @@ export function coordinator(ctx) {
     const warmCandidate = !fix && input.continue_from
       ? selected.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && item.created && !item.superseded)
       : null
-    const [inventory, native, child, warmSession, warmTokens, projectContext] = await Promise.all([
+    const [inventory, native, child, warmSession, warmUsage, projectContext] = await Promise.all([
       models(),
       rootSession(parentID),
       original ? session(sessionOf(original)) : null,
       warmCandidate ? session(sessionOf(warmCandidate)).catch(() => null) : null,
-      warmCandidate ? contextTokens(sessionOf(warmCandidate)) : 0,
+      warmCandidate ? contextUsage(sessionOf(warmCandidate)) : undefined,
       !fix ? readProjectContext(root.location.directory) : "",
     ])
     modelRef(routeName(selected.pinned.lead), inventory, "Lead")
@@ -597,7 +597,7 @@ export function coordinator(ctx) {
         sameDirectory(warmPrior.directory, native.location.directory) &&
         sameModel(warmPrior.route, workerRoute) &&
         warmPrior.note === record.pinned.workerNote &&
-        warmTokens < warmReuseMaxTokens &&
+        warmUsage?.tokens < warmReuseMaxTokens &&
         !tasks.some((item) => reserved(item) && sessionOf(item) === warmSid))
 
       const id = `ses_pair${randomUUID().replaceAll("-", "")}`
@@ -697,11 +697,19 @@ export function coordinator(ctx) {
         await ctx.session.switchModel({ sessionID: sid, model: task.route })
         // Compact bloated workers before a repair round so fixes don't drag 250K+ tokens of trial-and-error history.
         if (compactIfLarge && !task.reviewOf && ctx.session.compact) {
-          const tokens = await contextTokens(sid)
-          if (tokens >= workerCompactTokens) {
+          const usage = await contextUsage(sid)
+          if (usage?.tokens >= workerCompactTokens) {
             try {
-              await ctx.session.compact({ sessionID: sid, model: task.route })
+              await ctx.session.compact({ sessionID: sid })
               if (ctx.session.wait) await ctx.session.wait({ sessionID: sid }, { signal: tool.signal })
+              // A lossy summary can change an API name or omit a negative case.
+              // Restore the exact assignment only at the compaction boundary.
+              if (task.spec) text = [
+                `Original assignment for ${task.key}:`,
+                `Exact writable files: ${JSON.stringify(task.files)}`,
+                `Reference files: ${JSON.stringify(task.inputs ?? [])}`,
+                task.spec, "", text,
+              ].join("\n")
               const refreshed = await session(sid)
               if (refreshed?.time?.idle !== undefined) {
                 task.previousIdle = refreshed.time.idle
@@ -1253,10 +1261,57 @@ export function coordinator(ctx) {
   async function leadContextHint(rootID) {
     const root = (await state())[rootID]
     if (!root || root.tasks.some(reserved)) return undefined
-    const tokens = await contextTokens(rootID)
-    if (tokens < leadCompactTokens) return undefined
-    const approxK = Math.round(tokens / 1000)
-    return `Lead context is ~${approxK}K tokens (>= 230K). Pair will auto-compact when idle.`
+    const usage = await contextUsage(rootID)
+    if (!usage || usage.tokens < leadCompactTokens) return undefined
+    return `Lead context is ~${Math.round(usage.tokens / 1000)}K tokens. Pair can compact at a completed milestone or idle.`
+  }
+
+  async function outline(input, tool) {
+    const root = await rootSession(tool.sessionID)
+    assertLead((await state())[tool.sessionID], root, tool.agent)
+    const paths = fileScope(root.location.directory, input.files)
+    await allowRead(tool, paths)
+    const files = await Promise.all(input.files.map(async (file) => {
+      const map = await symbolMap(root.location.directory, [file], { minimum: 0 })
+      return map || `${file}: no index available; use read or grep.`
+    }))
+    return files.join("\n\n")
+  }
+
+  // A final suite tests the combined workspace, even if individual components
+  // were already accepted. Keep those receipts distinct from the batch verdict.
+  async function checkIntegration(names, ids, tool) {
+    const id = tool.sessionID
+    const native = await rootSession(id)
+    const tasks = await serial(async () => {
+      const ledger = await state()
+      assertLead(ledger[id], native, tool.agent)
+      const tasks = [...ids].map((taskID) => find(ledger[id], { task_id: taskID }))
+      if (tasks.some((task) => reserved(task) || !sameDirectory(task.directory, native.location.directory) ||
+          allTasks(ledger).some((other) => reserved(other) && conflicts(other, task)))) return null
+      for (const task of tasks) checking.add(task.id)
+      return tasks
+    })
+    if (!tasks) return { state: "blocked", reason: "Batch files are busy or the workspace changed." }
+    try {
+      return await checkSerial(async () => {
+        const snapshot = async () => digest(await Promise.all(tasks.map(revisions)))
+        const before = await snapshot()
+        const results = []
+        for (const name of names) {
+          tool.signal.throwIfAborted()
+          const result = await runCheck(ctx, tool, name, catalog.get(name), native.location.directory)
+          tool.signal.throwIfAborted()
+          results.push(result)
+          if (result.code !== 0 || result.error) break
+        }
+        const state = before !== await snapshot() ? "stale" :
+          results.every((r) => r.code === 0 && !r.error) ? "passed" : "failed"
+        return { state, results }
+      })
+    } finally {
+      for (const task of tasks) checking.delete(task.id)
+    }
   }
 
   async function batch(input, tool) {
@@ -1270,6 +1325,13 @@ export function coordinator(ctx) {
     }
     const autoAccept = input.auto_accept !== false
     const stopOnFailure = input.stop_on_failure === true
+    const interfaces = input.interfaces === undefined ? "" : brief(input.interfaces, "Shared interfaces")
+    const integrationChecks = input.integration_checks ?? []
+    if (!Array.isArray(integrationChecks) || integrationChecks.length > 8 ||
+        new Set(integrationChecks).size !== integrationChecks.length ||
+        integrationChecks.some((name) => !catalog.has(name) || ["python-syntax", "python-tests"].includes(name))) {
+      throw new PairError("Use up to eight distinct configured project checks for integration_checks.")
+    }
     const [native, before, currentPrefs] = await Promise.all([rootSession(rootID), state(), prefs()])
     assertLead(before[rootID], native, tool.agent)
     const defaultReview = before[rootID].pinned?.defaultReview ?? currentPrefs.defaultReview ?? "lead"
@@ -1278,7 +1340,12 @@ export function coordinator(ctx) {
     const nodes = new Map()
     for (const item of input.tasks) {
       const request_id = batchID ? `${batchID}-${item.task_key}`.slice(0, 64) : item.request_id
-      const normalized = { ...item, ...(request_id ? { request_id } : {}) }
+      // Include in the original spec, so replay, repair and independent review
+      // all refer to the same interface agreement, including after reload.
+      const normalized = {
+        ...item, ...(request_id ? { request_id } : {}),
+        ...(interfaces ? { constraints: `${brief(item.constraints, "Constraints")}\nShared interfaces: ${interfaces}` } : {}),
+      }
       const planned = contract(normalized, native.location.directory, catalog, project?.checkFor, defaultReview)
       if (nodes.has(planned.fields.key)) throw new PairError(`Duplicate task_key in batch: ${planned.fields.key}.`)
       const after = item.after ?? []
@@ -1513,7 +1580,7 @@ export function coordinator(ctx) {
         changedFiles.add(f.file)
         if (!f.unavailable) { totalAdded += f.added ?? 0; totalRemoved += f.removed ?? 0 }
       }
-      if (r.status === "accepted") {
+      if (r.status === "accepted" && res.ok) {
         accepted.push({
           id: r.id, key: r.key, status: "accepted", attempts: r.attempts, fixes: r.fixes,
           verification: r.verification,
@@ -1535,10 +1602,16 @@ export function coordinator(ctx) {
       }
     }
 
+    const finished = [...statusByKey.values()].every((status) => status === "done")
+    const integration = !integrationChecks.length ? undefined :
+      finished ? await checkIntegration(integrationChecks, batchTaskIds, bgTool) :
+      { state: "skipped", reason: "Resolve incomplete tasks before integration." }
     const finalLedger = (await state())[rootID]
     const batchWorkers = (finalLedger?.tasks ?? []).filter((t) => batchTaskIds.has(t.id) || batchTaskIds.has(t.reviewOf))
     const contextHint = await leadContextHint(rootID)
     return {
+      ok: accepted.length === nodes.size && (!integration || integration.state === "passed"),
+      ...(integration ? { integration } : {}),
       totals: {
         total: nodes.size,
         accepted: accepted.length,
@@ -1577,7 +1650,7 @@ export function coordinator(ctx) {
           const s = batchSummary.totals
           await notifyBackground(
             rootID,
-            `Background pair_batch finished (${s.accepted}/${s.total} accepted${s.needsAttention ? `, ${s.needsAttention} need attention` : ""})`,
+            `Background pair_batch finished (${s.accepted}/${s.total} accepted${s.needsAttention ? `, ${s.needsAttention} need attention` : ""}${batchSummary.integration ? `, integration: ${batchSummary.integration.state}` : ""})`,
             batchSummary,
           )
         }
@@ -1688,6 +1761,6 @@ export function coordinator(ctx) {
   return {
     state, prefs, preferences, save, status, setEnabled, launch, wait, accept, fallbackApplied, rootSession,
     assertLead, run, quick, join, compact, result, verify, finish, verdict, cancelled, block, batch,
-    userQueued, maybeCompactLead, dispose, prompts: promptSnapshot, checkNames: [...catalog.keys()],
+    userQueued, maybeCompactLead, outline, dispose, prompts: promptSnapshot, checkNames: [...catalog.keys()],
   }
 }
