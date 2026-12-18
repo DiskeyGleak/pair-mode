@@ -108,7 +108,11 @@ module.exports = plugin.defineWindow((ctx) => {
         `RPC ${method} failed (${res?.status ?? 0})`
       throw new Error(msg)
     }
-    return res.json
+    const body = res.json
+    if (body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "output")) {
+      return body.output
+    }
+    return body
   }
 
   function activeSession(explicit) {
