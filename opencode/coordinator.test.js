@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { claimed, coordinator } from "./coordinator.js"
 import { fileKey } from "./policy.js"
+import { leadPrompt } from "./prompts.js"
 
 const request = {
   request_id: "one", task_key: "example", files: ["answer.txt"], inputs: ["input.txt"],
@@ -23,6 +24,7 @@ async function fixture(t, options = {}) {
   const store = new Map()
   const children = new Map()
   const prompts = []
+  const synthetics = []
   const permissions = []
   const models = ["lead", "worker", "other"].map((id) => ({
     id, providerID: "p", enabled: true, capabilities: { tools: true }, variants: [],
@@ -57,12 +59,16 @@ async function fixture(t, options = {}) {
         children.get(input.sessionID).time.busy = ++time
         return { id: input.id }
       },
+      synthetic: (input) => {
+        synthetics.push(input)
+        return {}
+      },
       wait: ({ sessionID }) => finish(sessionID),
     },
   }
   const pair = coordinator(ctx)
   await Promise.all(["sesA", "sesB"].map((id) => pair.setEnabled(id, true)))
-  return { ctx, pair, write, children, finish, permissions, prompts, directory }
+  return { ctx, pair, write, children, finish, permissions, prompts, synthetics, directory }
 }
 
 test("queue admission retains claims until execution or cancellation of that exact message", async (t) => {
@@ -124,16 +130,65 @@ test("acceptance rejects a second root writing the same file and detects subsequ
   assert.equal(accepted.verification, "unverified")
 })
 
-test("an old task keeps its actual route visible and cannot send a fix to a previous provider selection", async (t) => {
+test("a model saved during Pair applies to new tasks without reactivation and cannot move an old conversation", async (t) => {
   const { pair, prompts } = await fixture(t)
   const done = await pair.run(request, tool())
-  await pair.setEnabled("sesA", false)
   await pair.save({ ...await pair.prefs(), worker: "p/other" })
-  const view = await pair.setEnabled("sesA", true)
+  const view = await pair.status("sesA")
   assert.equal(view.worker, "p/other")
+  assert.equal(view.settingsChanged, false)
   assert.equal(view.tasks[0].worker, "p/worker")
   await assert.rejects(pair.launch({ task_id: done.id, spec: "fix it" }, tool(), true), /route or instructions changed/)
   assert.equal(prompts.length, 1)
+  const next = await pair.run({ ...request, task_key: "second", request_id: "two" }, tool())
+  assert.equal(next.worker, "p/other")
+})
+
+test("saving max leaves a running high attempt alone; its next review and repair use max", async (t) => {
+  const { pair, ctx, children, finish } = await fixture(t)
+  ctx.model.list().find((m) => m.id === "worker").variants = [{ id: "high" }, { id: "max" }]
+  await pair.save({ ...await pair.prefs(), worker: "p/worker#high" })
+  const job = await pair.launch({ ...request, review: "independent" }, tool(), false)
+  await pair.save({ ...await pair.prefs(), worker: "p/worker#max" })
+  const view = await pair.status("sesA")
+  assert.equal(view.worker, "p/worker#max")
+  assert.equal(view.tasks[0].worker, "p/worker#high")
+  assert.equal(children.get(job.id).model.variant, "high")
+  const variants = []
+  ctx.session.wait = async ({ sessionID }) => {
+    const child = children.get(sessionID)
+    variants.push(child.model.variant)
+    if (child.agent === "pair-reviewer") {
+      await pair.verdict({ ...tool(sessionID), agent: "pair-reviewer" }, {
+        state: variants.length === 2 ? "changes" : "pass", report: "Verified output against input.",
+      })
+    }
+    finish(sessionID)
+  }
+  const [receipt] = (await pair.join({ task_id: job.id }, tool())).tasks
+  assert.deepEqual(variants, ["high", "max", "max", "max"])
+  assert.equal(receipt.worker, "p/worker#max")
+  assert.equal(receipt.fixesLeft, 1)
+  assert.equal(receipt.peer, "pass")
+})
+
+test("two automatic fixes exhaust the shared repair budget and give actionable feedback", async (t) => {
+  const { pair, ctx, children, finish } = await fixture(t)
+  let count = 0
+  ctx.session.wait = async ({ sessionID }) => {
+    if (children.get(sessionID).agent === "pair-reviewer") {
+      await pair.verdict({ ...tool(sessionID), agent: "pair-reviewer" },
+        { state: "changes", report: `Reproduced defect ${++count}` })
+    }
+    finish(sessionID)
+  }
+  const receipt = await pair.run({ ...request, review: "independent" }, tool())
+  assert.equal(receipt.attempts, 3)
+  assert.equal(receipt.fixesLeft, 0)
+  assert.match(receipt.next, /Do not call pair_fix/)
+  await assert.rejects(pair.launch({ task_id: receipt.id, spec: "another fix" }, tool(), true), /2\/2 repair rounds/)
+  await pair.save({ ...await pair.prefs(), maxFixes: 3 })
+  assert.equal((await pair.result("sesA", { task_id: receipt.id })).fixesLeft, 1)
 })
 
 test("duplicate requests reserve one child; changes to the contract are rejected", async (t) => {
@@ -208,14 +263,14 @@ test("worker blockers prevent automatic retries and cannot be cleared by accepti
   await assert.rejects(pair.accept("sesA", "build", { task_id: done.id, revision: done.revision, evidence }), /blocker/)
 })
 
-test("delegation policy is pinned until reactivation and Plan cannot start work", async (t) => {
+test("review policy is pinned until reactivation and Plan cannot start work", async (t) => {
   const { pair, prompts } = await fixture(t)
-  await pair.save({ ...await pair.prefs(), mode: "strict" })
+  await pair.save({ ...await pair.prefs(), defaultReview: "independent" })
   const current = await pair.status("sesA")
-  assert.equal(current.mode, "auto")
+  assert.equal(current.defaultReview, "lead")
   assert.equal(current.settingsChanged, true)
   await pair.setEnabled("sesA", false)
-  assert.equal((await pair.setEnabled("sesA", true)).mode, "strict")
+  assert.equal((await pair.setEnabled("sesA", true)).defaultReview, "independent")
   await assert.rejects(pair.run(request, { ...tool(), agent: "plan" }), /Plan/)
   assert.equal(prompts.length, 0)
 })
@@ -263,7 +318,7 @@ test("targeted wait checks and accepts one job while another reads a common depe
   assert.deepEqual((await pair.join({}, tool())).tasks, [])
 })
 
-test("a fresh read-only reviewer can request a repair, then a different reviewer must pass the new revision", async (t) => {
+test("a stateful read-only reviewer requests a repair, then reuses its session with an incremental delta", async (t) => {
   const { pair, ctx, children, write, prompts, finish, directory } = await fixture(t, { maxParallel: 1 })
   const reviewers = []
   ctx.session.wait = async ({ sessionID }) => {
@@ -274,7 +329,13 @@ test("a fresh read-only reviewer can request a repair, then a different reviewer
       const task = state.sesA.tasks.find((item) => item.id === sessionID)
       assert.deepEqual(task.paths, [])
       assert.equal(claimed(state, fileKey(directory, "answer.txt")).id, sessionID)
-      assert.equal(JSON.parse(prompts.at(-1).text).contract.includes("Contains 42"), true)
+      if (reviewers.length === 1) {
+        assert.match(prompts.at(-1).text, /Contains 42/)
+      } else {
+        assert.match(prompts.at(-1).text, /Follow-up review \(round 2\)/)
+        assert.match(prompts.at(-1).text, /Incremental diff since last review/)
+        assert.match(prompts.at(-1).text, /-41\n\+42/)
+      }
       assert.equal((await pair.compact("sesA")).slots, 0)
       const reviewer = { ...tool(sessionID), agent: "pair-reviewer" }
       await pair.verdict(reviewer, reviewers.length === 1 ?
@@ -287,33 +348,133 @@ test("a fresh read-only reviewer can request a repair, then a different reviewer
   const done = await pair.run({ ...request, review: "independent" }, tool())
   assert.equal(done.peer, "pass")
   assert.equal(done.fixes, 1)
-  assert.equal(new Set(reviewers).size, 2)
+  // Same reviewer session reused across both rounds for KV-cache efficiency
+  assert.equal(new Set(reviewers).size, 1)
   assert.equal(prompts[0].sessionID, prompts[2].sessionID)
   assert.match(prompts[2].text, /41 instead of 42/)
-  assert.match(done.changes.diff, /\+42/)
-  assert.doesNotMatch(done.changes.diff, /41/)
+  // Passed peer review omits redundant diff text in compact receipt; detail restores full diff
+  assert.equal(done.changes.diff, "")
+  const detailed = await pair.result("sesA", { task_id: done.id, detail: true }, tool())
+  assert.match(detailed.changes.diff, /\+42/)
+  assert.doesNotMatch(detailed.changes.diff, /41/)
   const status = await pair.status("sesA")
   assert.equal(status.total, 1)
-  assert.equal(status.usage.workers.workers, 3)
+  assert.equal(status.usage.workers.workers, 2)
+  assert.equal(status.stats.reviews, 2)
   assert.equal(status.stats.changesRequested, 1)
+  // Output change invalidates peer review
   write("modified after peer review")
   const stale = await pair.verify({ task_id: done.id }, tool())
   await assert.rejects(pair.accept("sesA", "build", { task_id: done.id, revision: stale.revision, evidence }), /Independent/)
 })
 
-test("a large code change requires a real verdict; a silent reviewer is not a pass", async (t) => {
+test("default review is lead; auto review skips small diffs and triggers on large code changes", async (t) => {
   const { pair, ctx, write, finish, children } = await fixture(t)
+  let linesToWrite = 300
+  let targetFile = "answer.js"
   ctx.session.wait = ({ sessionID }) => {
-    if (children.get(sessionID).agent === "pair-worker") write("line of changed code\n".repeat(300), "answer.js")
+    if (children.get(sessionID).agent === "pair-worker") write("line of changed code\n".repeat(linesToWrite), targetFile)
     finish(sessionID)
   }
-  const done = await pair.run({ ...request, files: ["answer.js"] }, tool())
+  // Default review="lead" does not spawn an independent reviewer even on 300 lines
+  const leadOnly = await pair.run({ ...request, request_id: "lead-default", task_key: "lead-default", files: ["answer.js"] }, tool())
+  assert.equal(leadOnly.peer, undefined)
+  assert.equal(leadOnly.changes.truncated, true)
+  assert.equal(leadOnly.changes.diff.length, 6000)
+
+  // review="auto" skips a small 20-line code change
+  linesToWrite = 20
+  targetFile = "small.js"
+  const smallAuto = await pair.run({ ...request, request_id: "auto-small", task_key: "auto-small", files: ["small.js"], review: "auto" }, tool())
+  assert.equal(smallAuto.peer, undefined)
+
+  // Explicit review="auto" on 300 new lines requires a real verdict; a silent reviewer is not a pass
+  linesToWrite = 300
+  targetFile = "large.js"
+  const done = await pair.run({ ...request, request_id: "auto-large", task_key: "auto-large", files: ["large.js"], review: "auto" }, tool())
   assert.equal(done.peer, "incomplete")
   assert.equal(done.changes.truncated, true)
   assert.equal(done.changes.files[0].added, 300)
-  assert.equal(done.changes.diff.length, 3000)
+  assert.equal(done.changes.diff.length, 6000)
   assert.equal((await pair.result("sesA", { task_id: done.id, detail: true }, tool())).changes.truncated, false)
   await assert.rejects(pair.accept("sesA", "build", { task_id: done.id, revision: done.revision, evidence }), /Independent/)
+})
+
+test("input-only change re-runs checks without wiping a passing peer verdict on unchanged outputs", async (t) => {
+  const { pair, ctx, children, write, finish } = await fixture(t, { checks: { ok: [process.execPath, "--version"] } })
+  let reviewCount = 0
+  ctx.session.wait = async ({ sessionID }) => {
+    const child = children.get(sessionID)
+    if (child.agent === "pair-reviewer") {
+      reviewCount++
+      await pair.verdict({ ...tool(sessionID), agent: "pair-reviewer" }, { state: "pass", report: "Verified output." })
+    } else write("42\n")
+    finish(sessionID)
+  }
+  const done = await pair.run({ ...request, checks: ["ok"], review: "independent" }, tool())
+  assert.equal(done.peer, "pass")
+  assert.equal(reviewCount, 1)
+  // Change only the input dependency; output file answer.txt is untouched
+  write("updated input", "input.txt")
+  const reverified = await pair.finish({ task_id: done.id }, tool(), true)
+  assert.equal(reverified.verification, "verified")
+  assert.equal(reverified.peer, "pass")
+  assert.equal(reviewCount, 1)
+  const accepted = await pair.accept("sesA", "build", { task_id: done.id, revision: reverified.revision, evidence })
+  assert.equal(accepted.status, "accepted")
+})
+
+test("failed check passes bounded output tail to worker and pair_accept(verify=true) handles direct Lead tweaks in one call", async (t) => {
+  const { ctx, pair, prompts, write } = await fixture(t, {
+    checks: { answer: [process.execPath, "-e", "const v=require('fs').readFileSync('answer.txt','utf8'); if(v!=='42'){console.error('EXPECTED_42_GOT_'+v); process.exit(1)}"] },
+  })
+  const prompt = ctx.session.prompt
+  ctx.session.prompt = (input) => {
+    write(prompts.length ? "42" : "41")
+    return prompt(input)
+  }
+  const done = await pair.run({ ...request, checks: ["answer"] }, tool())
+  assert.equal(done.verification, "verified")
+  assert.equal(done.fixes, 1)
+  assert.match(prompts[1].text, /EXPECTED_42_GOT_41/)
+
+  // Lead makes a small direct tweak and accepts in one verify=true step
+  write("42")
+  write("changed input", "input.txt")
+  const accepted = await pair.accept("sesA", "build", { task_id: done.id, verify: true, evidence }, false, tool())
+  assert.equal(accepted.status, "accepted")
+  assert.equal(accepted.verification, "verified")
+})
+
+test("manual Lead pair_fix after a passing peer review defaults to Lead review; separate reviewer route is honored", async (t) => {
+  const { pair, ctx, children, write, finish } = await fixture(t)
+  await pair.save({ ...await pair.prefs(), reviewer: "p/other" })
+  const reviewerModels = []
+  ctx.session.wait = async ({ sessionID }) => {
+    const child = children.get(sessionID)
+    if (child.agent === "pair-reviewer") {
+      reviewerModels.push(child.model.id)
+      await pair.verdict({ ...tool(sessionID), agent: "pair-reviewer" }, { state: "pass", report: "Looks good." })
+    } else write("42\n")
+    finish(sessionID)
+  }
+  const done = await pair.run({ ...request, review: "independent" }, tool())
+  assert.deepEqual(reviewerModels, ["other"])
+  assert.equal(done.peer, "pass")
+  // Manual Lead fix after pass does not force another cold independent review
+  await pair.launch({ task_id: done.id, spec: "Tiny wording tweak." }, tool(), true)
+  const [fixed] = (await pair.join({ task_id: done.id }, tool())).tasks
+  assert.deepEqual(reviewerModels, ["other"])
+  assert.equal(fixed.peer, undefined)
+  const accepted = await pair.accept("sesA", "build", { task_id: fixed.id, revision: fixed.revision, evidence })
+  assert.equal(accepted.status, "accepted")
+})
+
+test("leadPrompt stays static across turns for KV-cache stability", () => {
+  const a = leadPrompt("note", ["unit"], "auto", "lead")
+  const b = leadPrompt("note", ["unit"], "auto", "lead")
+  assert.equal(a, b)
+  assert.match(a, /Join outstanding workers before finishing/)
 })
 
 test("configured Python syntax check uses literal scoped filenames, even on the async path", async (t) => {
@@ -352,4 +513,409 @@ test("quick acceptance requires the project's exact check, an existing small dif
   write("old\n".repeat(12))
   const larger = await pair.quick({ ...input, auto_accept: true }, tool())
   assert.equal(larger.status, "review")
+})
+
+test("worker keeps configured max variant by default and honors explicit per-task effort", async (t) => {
+  const { pair, ctx, children, write, finish } = await fixture(t, {
+    checks: { ok: [process.execPath, "-e", "process.exit(require('fs').readFileSync('answer.txt','utf8')==='42'?0:1)"] },
+  })
+  ctx.model.list().find((m) => m.id === "worker").variants = [{ id: "low" }, { id: "high" }, { id: "max" }]
+  await pair.save({ ...await pair.prefs(), worker: "p/worker#max" })
+  const seenVariants = []
+  let runs = 0
+  ctx.session.wait = ({ sessionID }) => {
+    seenVariants.push(children.get(sessionID).model.variant)
+    write(++runs === 1 ? "41" : "42")
+    finish(sessionID)
+  }
+  const done = await pair.run({ ...request, checks: ["ok"] }, tool())
+  assert.equal(done.fixes, 1)
+  assert.deepEqual(seenVariants, ["max", "max"])
+  const lowSeen = []
+  ctx.session.wait = ({ sessionID }) => { lowSeen.push(children.get(sessionID).model.variant); write("42"); finish(sessionID) }
+  await pair.quick({ file: "answer.txt", task_key: "tiny", spec: "Quick edit", effort: "low" }, tool())
+  assert.deepEqual(lowSeen, ["low"])
+})
+
+test("auto-compacts bloated worker context before repair and refreshes previousIdle", async (t) => {
+  const { pair, ctx, children, write, finish } = await fixture(t)
+  let compacted = 0
+  ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "x".repeat(500_000) }] }]
+  ctx.session.compact = ({ sessionID }) => {
+    compacted++
+    children.get(sessionID).time.busy = 900
+  }
+  const origWait = ctx.session.wait
+  ctx.session.wait = ({ sessionID }) => origWait({ sessionID })
+  write("41")
+  const done = await pair.run(request, tool())
+  assert.equal(compacted, 0)
+  await pair.launch({ task_id: done.id, spec: "Fix to 42" }, tool(), true)
+  assert.equal(compacted, 1)
+  write("42")
+  const [fixed] = (await pair.join({ task_id: done.id }, tool())).tasks
+  assert.equal(fixed.status, "review")
+  assert.equal(fixed.fixes, 1)
+})
+
+test("warm worker continuation reuses lean session without double-counting usage, and falls back when bloated", async (t) => {
+  const { pair, ctx, children, prompts, write, finish } = await fixture(t)
+  let activeContextChars = 50_000
+  ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "x".repeat(activeContextChars) }] }]
+  ctx.session.wait = ({ sessionID }) => {
+    const child = children.get(sessionID)
+    child.cost = (child.cost ?? 0) + 0.05
+    child.tokens = { input: 1000, output: 200, reasoning: 100, cache: { read: 500, write: 0 } }
+    write("42")
+    finish(sessionID)
+  }
+  const first = await pair.run(request, tool())
+  await pair.accept("sesA", "build", { task_id: first.id, revision: first.revision, evidence })
+  // Lean session: Task 2 continues on the exact same OpenCode child session
+  const second = await pair.run({ ...request, request_id: "two", task_key: "second", continue_from: first.id }, tool())
+  assert.equal(second.continuedFrom, first.id)
+  assert.equal(prompts[1].sessionID, prompts[0].sessionID)
+  // Usage deduplicates by underlying OpenCode session (1 unique session, not 2)
+  const view = await pair.status("sesA")
+  assert.equal(view.total, 2)
+  assert.equal(view.usage.workers.workers, 1)
+  assert.equal(view.usage.workers.cost, 0.1)
+  await pair.accept("sesA", "build", { task_id: second.id, revision: second.revision, evidence })
+
+  // Bloated session (>400K chars): cleanly falls back to a fresh session
+  activeContextChars = 450_000
+  const third = await pair.run({ ...request, request_id: "three", task_key: "third", continue_from: second.id }, tool())
+  assert.equal(third.continuedFrom, undefined)
+  assert.notEqual(prompts[2].sessionID, prompts[0].sessionID)
+})
+
+test("pair_verify(review='independent') escalates a Lead-reviewed task on demand without rerunning green checks", async (t) => {
+  const { pair, ctx, children, write, finish, permissions } = await fixture(t, { checks: { ok: [process.execPath, "--version"] } })
+  let reviewed = 0
+  ctx.session.wait = async ({ sessionID }) => {
+    const child = children.get(sessionID)
+    if (child.agent === "pair-reviewer") {
+      reviewed++
+      await pair.verdict({ ...tool(sessionID), agent: "pair-reviewer" }, { state: "pass", report: "Escalated review passed." })
+    } else write("42")
+    finish(sessionID)
+  }
+  const done = await pair.run({ ...request, checks: ["ok"] }, tool())
+  assert.equal(done.peer, undefined)
+  assert.equal(done.verification, "verified")
+  const shellBefore = permissions.filter((p) => p.action === "shell").length
+  const escalated = await pair.finish({ task_id: done.id, review: "independent" }, tool(), true)
+  assert.equal(reviewed, 1)
+  assert.equal(escalated.peer, "pass")
+  assert.equal(permissions.filter((p) => p.action === "shell").length, shellBefore)
+})
+
+test("pair_wait(any=true) wakes as soon as the first parallel worker finishes", async (t) => {
+  const { pair, ctx, finish } = await fixture(t)
+  const slowGate = Promise.withResolvers()
+  const a = await pair.launch({ ...request, request_id: "pa", task_key: "pa", files: ["a.txt"], inputs: [] }, tool(), false)
+  const b = await pair.launch({ ...request, request_id: "pb", task_key: "pb", files: ["b.txt"], inputs: [] }, tool(), false)
+  ctx.session.wait = async ({ sessionID }, opts) => {
+    if (sessionID === a.id) {
+      await new Promise((resolve) => {
+        opts?.signal?.addEventListener("abort", resolve, { once: true })
+        slowGate.promise.then(resolve)
+      })
+      return
+    }
+    finish(sessionID)
+  }
+  const first = await pair.join({ any: true }, tool())
+  assert.equal(first.tasks.length, 1)
+  assert.equal(first.tasks[0].id, b.id)
+  assert.equal(first.pending, 1)
+  finish(a.id)
+  slowGate.resolve()
+  const rest = await pair.join({}, tool())
+  assert.equal(rest.tasks.length, 1)
+  assert.equal(rest.tasks[0].id, a.id)
+})
+
+test("large input file injects a compact symbol map into the initial worker brief", async (t) => {
+  const { pair, prompts, write } = await fixture(t)
+  const bigPy = ["class Router:", "    def route(self, goal):", "        return goal", ...Array.from({ length: 300 }, (_, i) => `# line ${i} ${"x".repeat(25)}`)].join("\n")
+  write(bigPy, "router.py")
+  await pair.run({ ...request, files: ["out.py"], inputs: ["router.py"] }, tool())
+  assert.match(prompts[0].text, /Reference symbol map/)
+  assert.match(prompts[0].text, /L1: Router/)
+  assert.match(prompts[0].text, /L2: route\(self, goal\)/)
+})
+
+test("pair_batch executes a dependency DAG in one call, serializes overlapping files, chains warm workers, and auto-accepts", async (t) => {
+  const { pair, ctx, prompts, write, finish } = await fixture(t, {
+    maxParallel: 2,
+    checks: { ok: [process.execPath, "--version"] },
+  })
+  const order = []
+  ctx.session.context = () => [{ type: "assistant", content: [{ type: "text", text: "lean context" }] }]
+  ctx.session.wait = ({ sessionID }) => {
+    const lastPrompt = prompts.findLast((p) => p.sessionID === sessionID)
+    const name = lastPrompt.text.match(/task ([a-z0-9-]+)|contract "([a-z0-9-]+)"/)?.[1] ?? lastPrompt.text.match(/contract "([a-z0-9-]+)"/)?.[1]
+    order.push(name)
+    if (name === "first") write("ok\n", "a.txt")
+    else if (name === "independent") write("ok\n", "b.txt")
+    else if (name === "followup") write("ok v2\n", "a.txt")
+    finish(sessionID)
+  }
+  const out = await pair.batch({
+    batch_id: "m1",
+    tasks: [
+      { task_key: "first", files: ["a.txt"], objective: "Create a", constraints: "None", acceptance: "a exists", checks: ["ok"] },
+      { task_key: "independent", files: ["b.txt"], objective: "Create b", constraints: "None", acceptance: "b exists", checks: ["ok"] },
+      { task_key: "followup", after: ["first"], files: ["a.txt"], objective: "Refine a", constraints: "None", acceptance: "a updated", checks: ["ok"] },
+    ],
+  }, tool())
+  assert.equal(out.totals.total, 3)
+  assert.equal(out.totals.accepted, 3)
+  assert.equal(out.totals.needsAttention, 0)
+  assert.equal(out.totals.skipped, 0)
+  assert.equal(out.accepted.length, 3)
+  // Followup ran AFTER first and chained onto first's warm worker session
+  const followupRow = out.accepted.find((r) => r.key === "followup")
+  const firstRow = out.accepted.find((r) => r.key === "first")
+  assert.equal(followupRow.continuedFrom, firstRow.id)
+  assert.ok(order.indexOf("first") < order.indexOf("followup"))
+  // All 3 tasks are accepted in ledger
+  const view = await pair.status("sesA")
+  assert.equal(view.stats.accepted, 3)
+})
+
+test("pair_batch rejects dependency cycles and skips downstream dependents when an upstream task fails", async (t) => {
+  const { pair } = await fixture(t, {
+    maxFixes: 0,
+    checks: { fail: [process.execPath, "-e", "console.error('BOOM'); process.exit(1)"], ok: [process.execPath, "--version"] },
+  })
+  await assert.rejects(pair.batch({
+    tasks: [
+      { task_key: "a", after: ["b"], files: ["a.txt"], objective: "A", constraints: "C", acceptance: "OK" },
+      { task_key: "b", after: ["a"], files: ["b.txt"], objective: "B", constraints: "C", acceptance: "OK" },
+    ],
+  }, tool()), /cycle/)
+
+  const out = await pair.batch({
+    tasks: [
+      { task_key: "broken", files: ["a.txt"], objective: "Fail", constraints: "C", acceptance: "OK", checks: ["fail"] },
+      { task_key: "downstream", after: ["broken"], files: ["c.txt"], objective: "Depends on broken", constraints: "C", acceptance: "OK", checks: ["ok"] },
+      { task_key: "unrelated", files: ["b.txt"], objective: "Succeeds", constraints: "C", acceptance: "OK", checks: ["ok"] },
+    ],
+  }, tool())
+  assert.equal(out.totals.accepted, 0)
+  assert.equal(out.totals.needsAttention, 2)
+  assert.equal(out.totals.skipped, 1)
+  assert.equal(out.needsAttention.find((t) => t.key === "unrelated").status, "review")
+  assert.match(out.needsAttention.find((t) => t.key === "unrelated").next, /no file changes/)
+  assert.equal(out.needsAttention.find((t) => t.key === "broken").key, "broken")
+  assert.match(out.needsAttention.find((t) => t.key === "broken").failureOutput, /BOOM/)
+  assert.equal(out.skipped[0].key, "downstream")
+  assert.match(out.skipped[0].reason, /broken/)
+})
+
+test("batch pair_accept surfaces contextHint at 230K measured tokens and maybeCompactLead auto-compacts when idle", async (t) => {
+  const { pair, ctx, write } = await fixture(t)
+  write("1", "a.txt")
+  write("2", "b.txt")
+  const a = await pair.run({ ...request, request_id: "ba", task_key: "ba", files: ["a.txt"], inputs: [] }, tool())
+  const b = await pair.run({ ...request, request_id: "bb", task_key: "bb", files: ["b.txt"], inputs: [] }, tool())
+  let compacted = 0
+  ctx.session.compact = () => { compacted++ }
+  ctx.session.context = ({ sessionID }) => sessionID === "sesA"
+    ? { window: { measured: 235_000 } }
+    : { window: { measured: 10_000 } }
+  const res = await pair.accept("sesA", "build", {
+    evidence: "Reviewed both a.txt and b.txt outputs.",
+    tasks: [
+      { task_id: a.id, revision: a.revision },
+      { task_id: b.id, revision: b.revision },
+    ],
+  }, false, tool())
+  assert.equal(res.accepted.length, 2)
+  assert.equal(res.accepted[0].status, "accepted")
+  assert.equal(res.accepted[1].status, "accepted")
+  assert.match(res.contextHint, /~235K tokens/)
+  assert.equal(await pair.maybeCompactLead("sesA"), true)
+  assert.equal(compacted, 1)
+})
+
+test("pair.prompts returns exact active system prompts for all three roles", async (t) => {
+  const { pair } = await fixture(t, { checks: { ok: [process.execPath, "--version"] } })
+  const activePrompts = await pair.prompts("sesA")
+  assert.equal(activePrompts.pinned, true)
+  assert.match(activePrompts.prompts.lead, /evaluate the feedback on its merits/)
+  assert.match(activePrompts.prompts.lead, /Checks: ok/)
+  assert.match(activePrompts.prompts.worker, /Pair Worker/)
+  assert.doesNotMatch(activePrompts.prompts.worker, /Minimize thinking tokens/)
+  assert.match(activePrompts.prompts.reviewer, /Independent read-only reviewer/)
+  assert.equal(activePrompts.prompts.scout, undefined)
+  await pair.setEnabled("sesA", false)
+  const preview = await pair.prompts("sesA")
+  assert.equal(preview.pinned, false)
+})
+
+test("shared .pair/context.md is loaded in full without a 3000-char cap, snapshotted onto tasks, and exposed in pair.prompts", async (t) => {
+  const { pair, directory } = await fixture(t)
+  mkdirSync(join(directory, ".pair"), { recursive: true })
+  const content = "# Jarvis Context\n" + "A".repeat(4000)
+  writeFileSync(join(directory, ".pair", "context.md"), content, "utf8")
+  const activePrompts = await pair.prompts("sesA")
+  assert.equal(activePrompts.hasProjectContext, true)
+  assert.match(activePrompts.prompts.worker, /Shared project context \(\.pair\/context\.md\):/)
+  assert.match(activePrompts.prompts.worker, /# Jarvis Context/)
+  assert.match(activePrompts.prompts.reviewer, /# Jarvis Context/)
+  const launched = await pair.launch(request, tool(), false)
+  const ledger = await pair.state()
+  const task = ledger.sesA.tasks.find((item) => item.id === launched.id)
+  assert.equal(task.projectContext.length, content.length)
+})
+
+test("pair_batch blocks auto-accept on empty diff, unverified/syntax-only code, stale replay, and overlapping auto_accept=false tasks", async (t) => {
+  const { pair, ctx, prompts, write, finish } = await fixture(t, {
+    checks: { ok: [process.execPath, "--version"] },
+  })
+
+  // 1. No-op worker + unverified code file must NOT auto-accept; docs-only change DOES auto-accept
+  ctx.session.wait = ({ sessionID }) => {
+    finish(sessionID)
+  }
+  const noop = await pair.batch({
+    batch_id: "guard1",
+    tasks: [
+      { task_key: "empty-diff", files: ["a.py"], objective: "Noop", constraints: "C", acceptance: "A", checks: ["ok"] },
+    ],
+  }, tool())
+  assert.equal(noop.totals.accepted, 0)
+  assert.equal(noop.totals.needsAttention, 1)
+  assert.match(noop.needsAttention[0].next, /no file changes/)
+
+  // 2. Unverified code file (no checks) -> needsAttention; docs-only (.md) -> auto-accepted
+  ctx.session.wait = ({ sessionID }) => {
+    const promptText = prompts.findLast((p) => p.sessionID === sessionID)?.text ?? ""
+    if (promptText.includes("code-unverified")) write("print(1)\n", "code.py")
+    if (promptText.includes("doc-only")) write("# Guide\n", "guide.md")
+    finish(sessionID)
+  }
+  const mixed = await pair.batch({
+    batch_id: "guard2",
+    tasks: [
+      { task_key: "code-unverified", files: ["code.py"], objective: "Code", constraints: "C", acceptance: "A" },
+      { task_key: "doc-only", files: ["guide.md"], objective: "Docs", constraints: "C", acceptance: "A" },
+    ],
+  }, tool())
+  assert.equal(mixed.totals.accepted, 1)
+  assert.equal(mixed.accepted[0].key, "doc-only")
+  assert.equal(mixed.totals.needsAttention, 1)
+  assert.equal(mixed.needsAttention[0].key, "code-unverified")
+  assert.match(mixed.needsAttention[0].next, /no behavioral check/)
+
+  // 3. Replaying an accepted task whose file was modified afterwards (stale) must block downstream dependents
+  write("v1\n", "base.md")
+  ctx.session.wait = ({ sessionID }) => {
+    write("v2\n", "base.md")
+    finish(sessionID)
+  }
+  const firstRun = await pair.batch({
+    batch_id: "stale1",
+    tasks: [
+      { task_key: "base", files: ["base.md"], objective: "Base", constraints: "C", acceptance: "A" },
+    ],
+  }, tool())
+  assert.equal(firstRun.totals.accepted, 1)
+  // Mutate base.md externally so the previously accepted revision is now stale
+  write("v3-external\n", "base.md")
+  const replayRun = await pair.batch({
+    batch_id: "stale1",
+    tasks: [
+      { task_key: "base", files: ["base.md"], objective: "Base", constraints: "C", acceptance: "A" },
+      { task_key: "dep", after: ["base"], files: ["dep.md"], objective: "Dep", constraints: "C", acceptance: "A" },
+    ],
+  }, tool())
+  assert.equal(replayRun.totals.skipped, 1)
+  assert.equal(replayRun.skipped[0].key, "dep")
+
+  // 4. auto_accept=false skips a sequential overlapping task instead of staling the prior unaccepted task
+  ctx.session.wait = ({ sessionID }) => {
+    write("step1\n", "shared.md")
+    finish(sessionID)
+  }
+  const manual = await pair.batch({
+    batch_id: "manual1",
+    auto_accept: false,
+    tasks: [
+      { task_key: "s1", files: ["shared.md"], objective: "Step 1", constraints: "C", acceptance: "A" },
+      { task_key: "s2", after: ["s1"], files: ["shared.md"], objective: "Step 2", constraints: "C", acceptance: "A" },
+    ],
+  }, tool())
+  assert.equal(manual.totals.skipped, 1)
+  assert.equal(manual.skipped[0].key, "s2")
+  assert.match(manual.skipped[0].reason, /unaccepted task "s1"/)
+})
+
+test("pair_batch yields immediately when user sends a message, continues in background, and notifies on completion", async (t) => {
+  const { ctx, pair, prompts, synthetics, finish, write } = await fixture(t)
+  const resolvers = new Map()
+  ctx.session.wait = ({ sessionID }) => new Promise((resolve) => {
+    resolvers.set(sessionID, () => { finish(sessionID); resolve() })
+  })
+
+  const batchPromise = pair.batch({
+    batch_id: "bg1",
+    tasks: [
+      { task_key: "t1", files: ["a.txt"], inputs: [], objective: "Write A", constraints: "Plain", acceptance: "A" },
+      { task_key: "t2", files: ["b.txt"], inputs: [], objective: "Write B", constraints: "Plain", acceptance: "B", after: ["t1"] },
+    ],
+  }, tool())
+
+  while (prompts.length < 1) await new Promise((r) => setTimeout(r, 10))
+  pair.userQueued({ sessionID: "sesA", item: { type: "user", payload: { text: "Quick question" } } })
+
+  const yielded = await batchPromise
+  assert.equal(yielded.yieldedForUser, true)
+  assert.deepEqual(yielded.running, ["t1"])
+  assert.deepEqual(yielded.pending, ["t2"])
+
+  // Background batch keeps running: finish t1 -> t2 launches -> finish t2 -> synthetic notice sent
+  write("A", "a.txt")
+  while (!resolvers.has(prompts[0].sessionID)) await new Promise((r) => setTimeout(r, 10))
+  resolvers.get(prompts[0].sessionID)()
+  while (prompts.length < 2) await new Promise((r) => setTimeout(r, 10))
+  write("B", "b.txt")
+  while (!resolvers.has(prompts[1].sessionID)) await new Promise((r) => setTimeout(r, 10))
+  resolvers.get(prompts[1].sessionID)()
+  while (synthetics.length < 1) await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(synthetics[0].sessionID, "sesA")
+  assert.equal(synthetics[0].resume, true)
+  assert.match(synthetics[0].description, /2\/2 accepted/)
+  pair.dispose()
+})
+
+test("pair_wait yields immediately when user sends a message and wakes Lead when worker finishes", async (t) => {
+  const { ctx, pair, prompts, synthetics, finish, write } = await fixture(t)
+  const resolvers = new Map()
+  ctx.session.wait = ({ sessionID }) => new Promise((resolve) => {
+    resolvers.set(sessionID, () => { finish(sessionID); resolve() })
+  })
+
+  await pair.launch({ ...request, request_id: "w1", task_key: "w1", files: ["a.txt"], inputs: [] }, tool(), false)
+  const waitPromise = pair.join({}, tool())
+
+  while (!resolvers.has(prompts[0].sessionID)) await new Promise((r) => setTimeout(r, 10))
+  pair.userQueued({ sessionID: "sesA", item: { type: "user", payload: { text: "Hold on" } } })
+
+  const yielded = await waitPromise
+  assert.equal(yielded.yieldedForUser, true)
+  assert.deepEqual(yielded.running, ["w1"])
+
+  write("done", "a.txt")
+  resolvers.get(prompts[0].sessionID)()
+  while (synthetics.length < 1) await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(synthetics[0].sessionID, "sesA")
+  assert.equal(synthetics[0].resume, true)
+  assert.match(synthetics[0].description, /1 task/)
+  pair.dispose()
 })

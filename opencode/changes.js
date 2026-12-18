@@ -32,7 +32,18 @@ async function snapshot(task) {
 export async function capture(task, spec) {
   const before = await snapshot(task)
   if (snapshots.size >= 32) snapshots.delete(snapshots.keys().next().value)
-  snapshots.set(task.id, { before, spec })
+  snapshots.set(task.id, { before, reviewed: null, spec })
+}
+
+export async function captureReview(task) {
+  const reviewed = await snapshot(task)
+  const existing = snapshots.get(task.id)
+  if (existing) {
+    existing.reviewed = reviewed
+  } else {
+    if (snapshots.size >= 32) snapshots.delete(snapshots.keys().next().value)
+    snapshots.set(task.id, { before: null, reviewed, spec: task.spec })
+  }
 }
 
 export const forget = (id) => snapshots.delete(id)
@@ -43,7 +54,10 @@ export async function requiresReview(task) {
   if (task.review !== "auto") return false
   const delta = await changes(task, 0)
   const code = delta.files?.filter(({ file }) => !/\.(md|txt|rst)$/i.test(file))
-  return !code || code.length > 1 || code.some(({ unavailable, added, removed }) => unavailable || added + removed >= 40)
+  if (!code || code.some(({ unavailable }) => unavailable)) return true
+  const churn = code.reduce((sum, { added, removed }) => sum + added + removed, 0)
+  const hasBehavioralCheck = (task.checks ?? []).some((name) => name !== "python-syntax")
+  return code.length >= 4 || churn >= 150 || (!hasBehavioralCheck && churn >= 80)
 }
 
 // Anchor on lines unique on both sides, then trim common edges in each gap.
@@ -79,14 +93,13 @@ const range = (start, length) => `${length ? start + 1 : start},${length}`
 const show = (prefix, items) => items.map((line) => prefix + line +
   (line.endsWith("\n") ? "" : "\n\\ No newline at end of file\n")).join("")
 
-export async function changes(task, limit = 3000) {
-  const base = snapshots.get(task.id)
-  if (!base) return { unavailable: true }
+async function diffAgainst(task, baseline, limit = 3000) {
+  if (!baseline) return { unavailable: true }
   const current = await snapshot(task)
   const files = []
   let diff = "", truncated = false
   for (const [i, file] of task.files.entries()) {
-    const old = base.before[i], now = current[i]
+    const old = baseline[i], now = current[i]
     if (old === undefined || now === undefined) {
       files.push({ file, unavailable: true })
       continue
@@ -94,7 +107,12 @@ export async function changes(task, limit = 3000) {
     if (old === now) continue
     const a = lines(old), b = lines(now)
     const edits = hunks(a, b)
-    const stat = { file, added: 0, removed: 0 }
+    const stat = {
+      file, added: 0, removed: 0,
+      ...(old === null ? { created: true } : {}),
+      ...(now === null ? { deleted: true } : {}),
+      ranges: [],
+    }
     files.push(stat)
     const append = (text) => {
       const space = limit - diff.length
@@ -105,6 +123,11 @@ export async function changes(task, limit = 3000) {
     for (const [j, { start, next, end, stop }] of edits.entries()) {
       stat.added += stop - next
       stat.removed += end - start
+      if (stat.ranges.length < 12) {
+        const lineStart = next + 1
+        const lineEnd = Math.max(lineStart, stop)
+        stat.ranges.push(lineStart === lineEnd ? `L${lineStart}` : `L${lineStart}-${lineEnd}`)
+      }
       const pre = Math.min(2, j ? Math.floor((start - edits[j - 1].end) / 2) : start)
       const post = Math.min(2, j + 1 < edits.length ? Math.ceil((edits[j + 1].start - end) / 2) : a.length - end)
       if (diff.length === limit) { truncated = true; continue }
@@ -114,4 +137,38 @@ export async function changes(task, limit = 3000) {
     }
   }
   return { files, diff, truncated }
+}
+
+export async function changes(task, limit = 3000) {
+  const base = snapshots.get(task.id)
+  if (!base?.before) return { unavailable: true }
+  const result = await diffAgainst(task, base.before, limit)
+  if (result.unavailable) return result
+  return {
+    files: result.files.map(({ file, added, removed, unavailable }) =>
+      unavailable ? { file, unavailable } : { file, added, removed }),
+    diff: result.diff,
+    truncated: result.truncated,
+  }
+}
+
+export async function reviewDelta(task, incremental = false, inlineLimit = 4000) {
+  const base = snapshots.get(task.id)
+  const baseline = incremental && base?.reviewed ? base.reviewed : base?.before
+  const delta = await diffAgainst(task, baseline, inlineLimit)
+  if (delta.unavailable) return { mode: "unavailable", incremental: false, files: task.files }
+  const largeNewFile = delta.files.some((item) => item.created && item.added > 120)
+  if (!delta.truncated && !largeNewFile && delta.diff.length <= inlineLimit) {
+    return {
+      mode: "inline",
+      incremental: !!(incremental && base?.reviewed),
+      files: delta.files,
+      diff: delta.diff,
+    }
+  }
+  return {
+    mode: "stat",
+    incremental: !!(incremental && base?.reviewed),
+    files: delta.files,
+  }
 }

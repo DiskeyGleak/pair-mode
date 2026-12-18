@@ -1,0 +1,35 @@
+id = "pair-mode"
+name = "Pair Mode"
+version = "0.4.0"
+contract = "1.15"
+description = "Lead and worker orchestration settings, status pill, and system prompt viewer."
+entry = "init.js"
+capabilities = ["server-write"]
+
+[[settings_search]]
+id = "lead-model"
+page = "pair-mode"
+title = "Lead model"
+description = "Model used by the Pair Mode Lead session"
+keywords = "pair lead model route"
+
+[[settings_search]]
+id = "worker-model"
+page = "pair-mode"
+title = "Worker model"
+description = "Model used for delegated Pair Mode workers"
+keywords = "pair worker model route"
+
+[[settings_search]]
+id = "reviewer-model"
+page = "pair-mode"
+title = "Reviewer model"
+description = "Optional separate model for independent review"
+keywords = "pair reviewer model"
+
+[[settings_search]]
+id = "default-review"
+page = "pair-mode"
+title = "Default review"
+description = "Lead review, auto for large diffs, or independent review"
+keywords = "pair review lead auto independent"
