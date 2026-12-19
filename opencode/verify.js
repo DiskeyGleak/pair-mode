@@ -5,7 +5,7 @@ import { captureReview, changes, forget, originalBrief, requiresReview, reviewDe
 import { symbolMap } from "./symbols.js"
 import {
   allTasks, busy, conflicts, data, formatChecks, formatReviewDelta, invalidatePeerReview,
-  ledgerKey, readProjectContext, recoverTaskForVerify, reserved, sameDirectory, sameModel,
+  readProjectContext, recoverTaskForVerify, reserved, rootOfTask, sameDirectory, sameModel,
   scope, sessionOf, summary, taskById, usage, workerFor, workerUsage,
 } from "./ledger.js"
 
@@ -28,9 +28,11 @@ function extractWorkerReport(messages, detail) {
 }
 
 export function createVerifier({
-  ctx, rt, state, prefs, session, models, rootSession, assertLead, catalog, project, vector,
+  ctx, rt, store, prefs, session, models, rootSession, assertLead, catalog, project, vector,
   runner, statusFn, leadContextHint,
 }) {
+  const state = store.read
+
   function find(root, input) {
     const task = root?.tasks.find((item) => input.task_id ? item.id === input.task_id : input.request_id && item.request === input.request_id)
     if (!task) throw new PairError("Select a task or request from this session.")
@@ -62,13 +64,12 @@ export function createVerifier({
     if (tool.agent !== reviewerAgent || !["pass", "changes", "blocked"].includes(input.state) || report.length > reviewVerdictMax) {
       throw new PairError(`Use a reviewer verdict with at most ${reviewVerdictMax} characters.`)
     }
-    return rt.serial(async () => {
-      const ledger = await state()
+    return store.mutate((ledger, touch) => {
       const task = workerFor(ledger, tool.sessionID)
       if (!task?.reviewOf || !active(task) || task.verdict) throw new PairError("No outstanding review.")
       task.verdict = { state: input.state, report }
       if (input.state === "changes") task.changesCount = (task.changesCount ?? 0) + 1
-      await ctx.storage.set(ledgerKey, ledger)
+      touch(rootOfTask(ledger, task.id))
       return "Verdict recorded. Finish now."
     })
   }
@@ -95,50 +96,58 @@ export function createVerifier({
     ])
     const currentRev = await revisions(owner)
     if (currentRev.combined !== receipt.revision) throw new PairError("Stale revision. Reverify before review.")
-    const { task, reused } = await rt.serial(async () => {
-      const [ledger, config] = await Promise.all([state(), prefs()])
-      const root = ledger[id]
-      const current = reviewable(ledger, id, input, native, tool.agent)
-      if (current.revision !== receipt.revision || current.attempts !== receipt.attempts) throw new PairError("Review target changed.")
-      if (!current.spec) current.spec = spec
-      const route = modelRef(config.reviewer || config.worker, inventory, "Reviewer")
-      if (root.tasks.filter(active).length >= config.maxParallel) throw new PairError("No free reviewer slot. Join another worker first.")
-      const existingPeer = current.lastReviewID
-        ? root.tasks.find((item) => item.id === current.lastReviewID && item.reviewOf === current.id)
-        : null
-      const canReuse = !!(existingPeer && existingPeer.created && !reserved(existingPeer) &&
-        sameDirectory(existingPeer.directory, current.directory) &&
-        priorSession && priorSession.parentID === id && !busy(priorSession) &&
-        sameModel(existingPeer.route, route))
-      let peer
-      if (canReuse) {
-        peer = existingPeer
-        peer.previousIdle = priorSession.time.idle ?? 0
-        peer.route = route
-        peer.readPaths = scope(current)
-        peer.targetRevision = current.revision
-        peer.messageID = `msg_pair${randomUUID().replaceAll("-", "")}`
-        peer.status = "starting"
-        peer.attempts = (peer.attempts ?? 1) + 1
-        delete peer.verdict
-      } else {
-        peer = {
-          id: `ses_pair${randomUUID().replaceAll("-", "")}`, messageID: `msg_pair${randomUUID().replaceAll("-", "")}`,
-          key: `review:${current.key}`, route, directory: current.directory,
-          ...(projectContext ? { projectContext } : {}),
-          files: [], paths: [], readPaths: scope(current), attempts: 1, fixes: 0, changesCount: 0,
-          reviewOf: current.id, targetRevision: current.revision, status: "starting", created: false,
+    const contextHash = projectContext ? await store.putContext(projectContext) : null
+    let launchedPeerID = null
+    let task, reused
+    try {
+      ;({ task, reused } = await store.mutate(async (ledger, touch) => {
+        const config = await prefs()
+        const root = ledger[id]
+        const current = reviewable(ledger, id, input, native, tool.agent)
+        if (current.revision !== receipt.revision || current.attempts !== receipt.attempts) throw new PairError("Review target changed.")
+        if (!current.spec) current.spec = spec
+        const route = modelRef(config.reviewer || config.worker, inventory, "Reviewer")
+        if (root.tasks.filter(active).length >= config.maxParallel) throw new PairError("No free reviewer slot. Join another worker first.")
+        const existingPeer = current.lastReviewID
+          ? root.tasks.find((item) => item.id === current.lastReviewID && item.reviewOf === current.id)
+          : null
+        const canReuse = !!(existingPeer && existingPeer.created && !reserved(existingPeer) &&
+          sameDirectory(existingPeer.directory, current.directory) &&
+          priorSession && priorSession.parentID === id && !busy(priorSession) &&
+          sameModel(existingPeer.route, route))
+        let peer
+        if (canReuse) {
+          peer = existingPeer
+          peer.previousIdle = priorSession.time.idle ?? 0
+          peer.route = route
+          peer.readPaths = scope(current)
+          peer.targetRevision = current.revision
+          peer.messageID = `msg_pair${randomUUID().replaceAll("-", "")}`
+          peer.status = "starting"
+          peer.attempts = (peer.attempts ?? 1) + 1
+          delete peer.verdict
+        } else {
+          peer = {
+            id: `ses_pair${randomUUID().replaceAll("-", "")}`, messageID: `msg_pair${randomUUID().replaceAll("-", "")}`,
+            key: `review:${current.key}`, route, directory: current.directory,
+            ...(contextHash ? { projectContextHash: contextHash } : {}),
+            files: [], paths: [], readPaths: scope(current), attempts: 1, fixes: 0, changesCount: 0,
+            reviewOf: current.id, targetRevision: current.revision, status: "starting", created: false,
+          }
+          root.tasks.push(peer)
         }
-        root.tasks.push(peer)
-      }
-      current.reviewID = peer.id
-      current.lastReviewID = peer.id
-      current.peer = { state: "pending" }
-      rt.launches.set(peer.id, true)
-      try { await ctx.storage.set(ledgerKey, ledger) }
-      catch (error) { rt.launches.delete(peer.id); throw error }
-      return { task: peer, reused: canReuse }
-    })
+        current.reviewID = peer.id
+        current.lastReviewID = peer.id
+        current.peer = { state: "pending" }
+        launchedPeerID = peer.id
+        rt.launches.set(peer.id, true)
+        touch(id)
+        return { task: peer, reused: canReuse }
+      }))
+    } catch (error) {
+      if (launchedPeerID) rt.launches.delete(launchedPeerID)
+      throw error
+    }
     const [delta, outline] = await Promise.all([
       reviewDelta(owner, reused, 4000),
       !reused ? symbolMap(owner.directory, owner.inputs ?? []) : "",
@@ -221,20 +230,19 @@ export function createVerifier({
   async function verify(input, tool) {
     const id = tool.sessionID
     const native = await rootSession(id)
-    const task = await rt.serial(async () => {
-      const ledger = await state()
-      const task = reviewable(ledger, id, input, native, tool.agent, { allowRecover: input.recover === true })
-      if (!sameChecks(task)) {
+    const task = await store.mutate((ledger, touch) => {
+      const current = reviewable(ledger, id, input, native, tool.agent, { allowRecover: input.recover === true })
+      if (!sameChecks(current)) {
         throw new PairError("Configured checks changed. Start a new contract.")
       }
-      if (input.brief && !task.spec) task.spec = brief(input.brief, "Original brief")
-      if (input.recover === true) recoverTaskForVerify(task)
+      if (input.brief && !current.spec) current.spec = brief(input.brief, "Original brief")
+      if (input.recover === true) recoverTaskForVerify(current)
       // Invalidate prior success durably before any permission prompt or I/O.
       // An interrupted recheck must never leave the old receipt acceptable.
-      task.verification = { state: "stale" }
-      await ctx.storage.set(ledgerKey, ledger)
-      rt.checking.add(task.id)
-      return task
+      current.verification = { state: "stale" }
+      touch(id)
+      rt.checking.add(current.id)
+      return current
     })
     try {
       await rt.checkSerial(async () => {
@@ -258,8 +266,7 @@ export function createVerifier({
         if (failureOutput) rt.setCheckOutput(task.id, failureOutput)
         else rt.clearCheckOutput(task.id)
         const results = rawResults.map(({ output: _omitted, ...stored }) => stored)
-        await rt.serial(async () => {
-          const ledger = await state()
+        await store.mutate((ledger, touch) => {
           const current = find(ledger[id], input)
           if (current.attempts !== task.attempts || current.status !== "review") throw new PairError("Task changed during verification.")
           // Only invalidate an existing peer review when writable outputs actually
@@ -275,7 +282,7 @@ export function createVerifier({
           current.outputRevision = after.files
           current.needsReview = needsReview
           current.verification = { state: outcome, results }
-          await ctx.storage.set(ledgerKey, ledger)
+          touch(id)
         })
       })
     } finally { rt.checking.delete(task.id) }
@@ -288,8 +295,7 @@ export function createVerifier({
     // Lead recovery or on-demand escalation via pair_verify
     if (recheck && (target.recover === true || target.review === "independent")) {
       const native = await rootSession(rootID)
-      await rt.serial(async () => {
-        const ledger = await state()
+      await store.mutate((ledger, touch) => {
         const task = reviewable(ledger, rootID, target, native, tool.agent, { allowRecover: target.recover === true })
         if (target.recover === true) recoverTaskForVerify(task)
         if (target.review === "independent") {
@@ -297,7 +303,7 @@ export function createVerifier({
           task.needsReview = true
         }
         if (target.brief && !task.spec) task.spec = brief(target.brief, "Original brief")
-        await ctx.storage.set(ledgerKey, ledger)
+        touch(rootID)
       })
     }
     while (true) {
@@ -344,12 +350,11 @@ export function createVerifier({
       }, tool, true)
     }
     const receipt = await result(rootID, target, tool)
-    await rt.serial(async () => {
-      const ledger = await state()
+    await store.mutate((ledger, touch) => {
       const current = find(ledger[rootID], target)
       if (current.attempts === receipt.attempts && !reserved(current)) {
         current.delivered = true
-        await ctx.storage.set(ledgerKey, ledger)
+        touch(rootID)
       }
     })
     return receipt
@@ -363,11 +368,11 @@ export function createVerifier({
     const tasks = await rt.serial(async () => {
       const ledger = await state()
       assertLead(ledger[id], native, tool.agent)
-      const tasks = [...ids].map((taskID) => find(ledger[id], { task_id: taskID }))
-      if (tasks.some((task) => reserved(task) || !sameDirectory(task.directory, native.location.directory) ||
+      const list = [...ids].map((taskID) => find(ledger[id], { task_id: taskID }))
+      if (list.some((task) => reserved(task) || !sameDirectory(task.directory, native.location.directory) ||
           allTasks(ledger).some((other) => reserved(other) && conflicts(other, task)))) return null
-      for (const task of tasks) rt.checking.add(task.id)
-      return tasks
+      for (const task of list) rt.checking.add(task.id)
+      return list
     })
     if (!tasks) return { state: "blocked", reason: "Batch files are busy or the workspace changed." }
     try {
@@ -406,8 +411,7 @@ export function createVerifier({
     await runner.reconcile(allTasks(before).filter((task) => active(task) && (task.id === target.id || conflicts(task, target))))
     const candidate = reviewable(await state(), id, input, native, agent)
     const observed = (await revisions(candidate)).combined
-    return rt.serial(async () => {
-      const ledger = await state()
+    return store.mutate((ledger, touch) => {
       const task = reviewable(ledger, id, input, native, agent)
       if (task.blocker) throw new PairError("Resolve the reported blocker with a narrowed fix or a new task.")
       if (task.attempts !== candidate.attempts || task.revision !== observed || input.revision !== observed ||
@@ -420,7 +424,7 @@ export function createVerifier({
       task.acceptedAt = Date.now()
       task.automatic = automatic
       task.evidence = evidence
-      await ctx.storage.set(ledgerKey, ledger)
+      touch(id)
       forget(task.id)
       rt.clearCheckOutput(task.id)
       return summary(task)

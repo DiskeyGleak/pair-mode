@@ -6,9 +6,10 @@ import { leadPrompt, reviewerPromptText, workerPrompt } from "./prompts.js"
 import { symbolMap } from "./symbols.js"
 import { lastInputUsage } from "./context.js"
 import {
-  boundedSet, busy, claimed, data, getRuntime, getWorkspaceQueues, ledgerKey, readProjectContext,
+  boundedSet, busy, claimed, data, getRuntime, getWorkspaceQueues, readProjectContext,
   reserved, routeName, sameDirectory, sessionOf, summary, usage, workerFor, workerUsage,
 } from "./ledger.js"
+import { createLedgerStore } from "./store.js"
 import { createYieldManager } from "./yield.js"
 import { createRunner } from "./runner.js"
 import { createVerifier } from "./verify.js"
@@ -18,11 +19,12 @@ export { claimed, data, getWorkspaceQueues, sessionOf, workerFor }
 
 export function coordinator(ctx) {
   const rt = getRuntime(ctx.location.directory)
+  const store = createLedgerStore(ctx, rt)
   const project = Object.entries(ctx.options?.projects ?? {}).find(([path]) => sameDirectory(path, ctx.location.directory))?.[1]
   const catalog = commands({ ...ctx.options, ...project, checks: { ...ctx.options?.checks, ...project?.checks } })
   const vector = (task, name, opts) => checkVector(name, catalog, task.files, task.directory, { ...opts, checks: task.checks })
   const prefsKey = `settings-v1:${ctx.location.directory}`
-  const state = async () => (await ctx.storage.get(ledgerKey)) ?? {}
+  const state = store.read
   const prefs = async () => {
     const saved = await ctx.storage.get(prefsKey)
     if (!saved) return { ...settings(ctx.options), revision: 0 }
@@ -104,7 +106,7 @@ export function coordinator(ctx) {
 
   const yielder = createYieldManager(ctx)
   const runner = createRunner({
-    ctx, rt, state, prefs, session, models, contextUsage, rootSession, assertLead, catalog, project,
+    ctx, rt, store, prefs, session, models, contextUsage, rootSession, assertLead, catalog, project,
   })
 
   function snapshot(root, config, native, joining) {
@@ -153,7 +155,7 @@ export function coordinator(ctx) {
   }
 
   const verifier = createVerifier({
-    ctx, rt, state, prefs, session, models, rootSession, assertLead, catalog, project, vector,
+    ctx, rt, store, prefs, session, models, rootSession, assertLead, catalog, project, vector,
     runner, statusFn: status, leadContextHint,
   })
   const batcher = createBatcher({
@@ -196,10 +198,9 @@ export function coordinator(ctx) {
       if (root.enabled === enabled) return snapshot(root, config, native)
       if (busy(native)) throw new PairError("Wait until the root session is idle before changing Pair Mode.")
       if (enabled && root.tasks.some(reserved)) throw new PairError("Wait for previous Pair workers before re-enabling.")
-      const commit = (patch) => rt.serial(async () => {
-        const latest = await state()
+      const commit = (patch) => store.mutate((latest, touch) => {
         latest[id] = { ...(latest[id] ?? root), ...patch }
-        await ctx.storage.set(ledgerKey, latest)
+        touch(id)
         return snapshot(latest[id], config, native)
       })
       if (enabled) {
@@ -396,7 +397,8 @@ export function coordinator(ctx) {
   const wait = (id, signal, taskID) => runner.wait(id, signal, taskID, status)
 
   return {
-    state, prefs, preferences, save, status, setEnabled, launch: runner.launch, wait, accept: verifier.accept,
+    state: store.snapshotState, readState: store.read, taskContext: store.taskContext,
+    prefs, preferences, save, status, setEnabled, launch: runner.launch, wait, accept: verifier.accept,
     rootSession, assertLead, run, quick, join, compact, result: verifier.result, verify: verifier.verify,
     finish: verifier.finish, verdict: verifier.verdict, cancelled: runner.cancelled, block: runner.block,
     batch: batcher.batch, userQueued: yielder.userQueued, maybeCompactLead, outline, dispose: yielder.dispose,

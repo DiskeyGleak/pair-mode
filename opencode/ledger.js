@@ -33,6 +33,7 @@ export function getWorkspaceQueues(directory) {
       tail: Promise.resolve(),
       checkTail: Promise.resolve(),
       checkOutputs: new Map(),
+      storageEpoch: 0,
     }
     registry.workspaces.set(key, ws)
   }
@@ -42,6 +43,7 @@ export function getWorkspaceQueues(directory) {
 export function getRuntime(directory) {
   const ws = getWorkspaceQueues(directory)
   return {
+    ws,
     launches: registry.launches,
     checking: registry.checking,
     toggling: registry.toggling,
@@ -85,6 +87,18 @@ export const sameDirectory = (a, b) => {
 }
 export const allTasks = (ledger) => Object.values(ledger).flatMap((root) => root.tasks)
 export const taskById = (ledger, id) => allTasks(ledger).find((task) => task.id === id)
+export const rootOfTask = (ledger, taskID) => {
+  for (const [rootID, root] of Object.entries(ledger)) {
+    if (root?.tasks?.some((task) => task.id === taskID)) return rootID
+  }
+  return undefined
+}
+export const rootOfSession = (ledger, sessionID) => {
+  for (const [rootID, root] of Object.entries(ledger)) {
+    if (root?.tasks?.some((task) => sessionOf(task) === sessionID)) return rootID
+  }
+  return undefined
+}
 export const workerFor = (ledger, sessionID) => {
   const matches = allTasks(ledger).filter((task) => sessionOf(task) === sessionID)
   return matches.find(active) ?? matches.findLast((task) => !task.superseded) ?? matches.at(-1)

@@ -5,6 +5,8 @@ import { join } from "node:path"
 import test from "node:test"
 import { claimed, coordinator, getWorkspaceQueues } from "./coordinator.js"
 import { runCheck } from "./contract.js"
+import { getRuntime } from "./ledger.js"
+import { createLedgerStore } from "./store.js"
 import { fileKey } from "./policy.js"
 import { leadPrompt } from "./prompts.js"
 import { lastInputUsage } from "./context.js"
@@ -870,7 +872,7 @@ test("pair.prompts returns exact active system prompts for all three roles", asy
   assert.equal(preview.pinned, false)
 })
 
-test("shared .pair/context.md is loaded in full without a 3000-char cap, snapshotted onto tasks, and exposed in pair.prompts", async (t) => {
+test("shared .pair/context.md is loaded in full without a 3000-char cap, deduplicated by hash in storage, and exposed in pair.prompts", async (t) => {
   const { pair, directory } = await fixture(t)
   mkdirSync(join(directory, ".pair"), { recursive: true })
   const content = "# Jarvis Context\n" + "A".repeat(4000)
@@ -883,7 +885,9 @@ test("shared .pair/context.md is loaded in full without a 3000-char cap, snapsho
   const launched = await pair.launch(request, tool(), false)
   const ledger = await pair.state()
   const task = ledger.sesA.tasks.find((item) => item.id === launched.id)
-  assert.equal(task.projectContext.length, content.length)
+  assert.equal(task.projectContext, undefined)
+  assert.equal(typeof task.projectContextHash, "string")
+  assert.equal((await pair.taskContext(task)).length, content.length)
 })
 
 test("pair_batch blocks auto-accept on empty diff, unverified/syntax-only code, stale replay, and overlapping auto_accept=false tasks", async (t) => {
@@ -1278,4 +1282,97 @@ test("pair_fix throws clean PairError if the original child session was deleted"
     return origGet({ sessionID })
   }
   await assert.rejects(pair.launch({ task_id: done.id, spec: "Fix it" }, tool(), true), /no longer available/)
+})
+
+
+test("storage shards sessions per root, deduplicates .pair/context.md blobs, caches reads, and migrates legacy sessions-v1", async (t) => {
+  const { ctx, pair, directory, write, finish } = await fixture(t)
+  const gets = []
+  const sets = []
+  const origGet = ctx.storage.get
+  const origSet = ctx.storage.set
+  ctx.storage.get = (key) => { gets.push(key); return origGet(key) }
+  ctx.storage.set = (key, value) => { sets.push(key); return origSet(key, value) }
+
+  mkdirSync(join(directory, ".pair"), { recursive: true })
+  const bigContext = "# Shared Architecture\n" + "Z".repeat(5000)
+  writeFileSync(join(directory, ".pair", "context.md"), bigContext, "utf8")
+  write("42", "a.txt")
+  write("42", "b.txt")
+
+  // Run two tasks on sesA -> only ONE context-v1 blob written, sesB shard is never rewritten
+  sets.length = 0
+  const t1 = await pair.run({ ...request, request_id: "s1", task_key: "s1", files: ["a.txt"], inputs: [] }, tool("sesA"))
+  const t2 = await pair.run({ ...request, request_id: "s2", task_key: "s2", files: ["b.txt"], inputs: [] }, tool("sesA"))
+  const contextWrites = sets.filter((k) => k.startsWith("context-v1:"))
+  assert.equal(contextWrites.length, 1)
+  assert.ok(!sets.includes("session-v1:sesB"))
+  assert.ok(sets.includes("session-v1:sesA"))
+  const storedSesA = origGet("session-v1:sesA")
+  assert.ok(!JSON.stringify(storedSesA).includes("ZZZZZZ"))
+  const ledger = await pair.state()
+  const task1 = ledger.sesA.tasks.find((item) => item.id === t1.id)
+  const task2 = ledger.sesA.tasks.find((item) => item.id === t2.id)
+  assert.equal(task1.projectContextHash, task2.projectContextHash)
+  assert.equal(await pair.taskContext(task1), bigContext)
+
+  // Steady-state reads hit the in-memory cache with 0 storage.get calls
+  gets.length = 0
+  await pair.readState()
+  await pair.readState()
+  assert.equal(gets.length, 0)
+
+  // Legacy sessions-v1 with inline projectContext migrates cleanly into sharded v2 on cold load
+  const legacyBlob = {
+    sesA: {
+      ...storedSesA,
+      tasks: [{
+        ...task1,
+        id: "ses_pairlegacy1",
+        projectContext: "# Legacy Context\n" + "L".repeat(2000),
+      }],
+    },
+  }
+  delete legacyBlob.sesA.tasks[0].projectContextHash
+  origSet("sessions-v1", legacyBlob)
+  const reloaded = coordinator(ctx)
+  const migrated = await reloaded.state()
+  const migratedTask = migrated.sesA.tasks[0]
+  assert.equal(migratedTask.projectContext, undefined)
+  assert.equal(typeof migratedTask.projectContextHash, "string")
+  assert.match(await reloaded.taskContext(migratedTask), /# Legacy Context/)
+  assert.equal(origGet("sessions-v1"), null)
+  assert.ok(finish)
+})
+
+test("orphaned context-v1 blobs are cleaned up once no tasks reference them", async (t) => {
+  const { ctx, pair, directory, write } = await fixture(t)
+  const deleted = []
+  const origGet = ctx.storage.get
+  const origSet = ctx.storage.set
+  ctx.storage.delete = (key) => { deleted.push(key); origSet(key, undefined) }
+
+  mkdirSync(join(directory, ".pair"), { recursive: true })
+  writeFileSync(join(directory, ".pair", "context.md"), "# Old Context v1", "utf8")
+  write("1", "a.txt")
+  ctx.session.context = () => [{ type: "assistant", content: [], tokens: { input: 1000 } }]
+  const first = await pair.run({ ...request, request_id: "gc1", task_key: "gc1", files: ["a.txt"], inputs: [] }, tool())
+  const oldHash = (await pair.state()).sesA.tasks.find((item) => item.id === first.id).projectContextHash
+  assert.ok(oldHash)
+  assert.equal(origGet(`context-v1:${oldHash}`), "# Old Context v1")
+
+  // Continue warm from first -> first is superseded (drops its ref) and second inherits oldHash (still referenced!)
+  const second = await pair.run({ ...request, request_id: "gc2", task_key: "gc2", files: ["a.txt"], inputs: [], continue_from: first.id }, tool())
+  assert.equal(origGet(`context-v1:${oldHash}`), "# Old Context v1")
+  assert.equal((await pair.state()).sesA.tasks.find((item) => item.id === second.id).projectContextHash, oldHash)
+  assert.equal(deleted.length, 0)
+
+  // Once the final reference to oldHash is removed, mutate() deletes the orphaned context-v1 blob
+  const directStore = createLedgerStore(ctx, getRuntime(directory))
+  await directStore.mutate((ledger, touch) => {
+    for (const task of ledger.sesA.tasks) delete task.projectContextHash
+    touch("sesA")
+  })
+  assert.deepEqual(deleted, [`context-v1:${oldHash}`])
+  assert.deepEqual(origGet("sessions-index-v2").contextHashes, [])
 })

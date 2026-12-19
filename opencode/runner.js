@@ -8,14 +8,16 @@ import { contract, revisions } from "./contract.js"
 import { capture, requiresReview } from "./changes.js"
 import { symbolMap } from "./symbols.js"
 import {
-  allTasks, budget, busy, claimed, data, ledgerKey, markTaskInterrupted, missing,
-  readProjectContext, reserved, resetTaskForFix, routeName, sameDirectory, sameModel,
+  allTasks, budget, busy, claimed, data, markTaskInterrupted, missing,
+  readProjectContext, reserved, resetTaskForFix, rootOfTask, routeName, sameDirectory, sameModel,
   scope, sessionOf, taskById, usage, workerFor,
 } from "./ledger.js"
 
 export function createRunner({
-  ctx, rt, state, prefs, session, models, contextUsage, rootSession, assertLead, catalog, project,
+  ctx, rt, store, prefs, session, models, contextUsage, rootSession, assertLead, catalog, project,
 }) {
+  const state = store.read
+
   async function allowRead(tool, paths) {
     await ctx.permission.assert({
       sessionID: tool.sessionID, agent: tool.agent, action: "read", resources: paths,
@@ -57,20 +59,20 @@ export function createRunner({
       return { task, patch }
     }))
     if (!updates.some(Boolean)) return
-    await rt.serial(async () => {
-      const ledger = await state()
+    await store.mutate((ledger, touch) => {
       for (const { task, patch } of updates.filter(Boolean)) {
         const latest = taskById(ledger, task.id)
         if (latest?.attempts !== task.attempts || latest.status !== task.status || rt.launches.has(task.id)) continue
         Object.assign(latest, patch)
+        touch(rootOfTask(ledger, latest.id))
         if (latest.reviewOf && !active(latest)) {
           const owner = taskById(ledger, latest.reviewOf)
           if (owner?.reviewID === latest.id && owner.revision === latest.targetRevision) {
             owner.peer = latest.status === "reviewed" && latest.verdict ? latest.verdict : { state: "incomplete" }
+            touch(rootOfTask(ledger, owner.id))
           }
         }
       }
-      await ctx.storage.set(ledgerKey, ledger)
     })
   }
 
@@ -78,12 +80,12 @@ export function createRunner({
     const sessionID = event?.sessionID
     const inboxID = event?.inboxID
     if (typeof sessionID !== "string" || !sessionID.startsWith("ses_pair")) return
-    await rt.serial(async () => {
-      const ledger = await state()
+    await store.mutate((ledger, touch) => {
       const task = workerFor(ledger, sessionID)
       if (!task || !active(task) || task.messageID !== inboxID) return
       markTaskInterrupted(ledger, task)
-      await ctx.storage.set(ledgerKey, ledger)
+      touch(rootOfTask(ledger, task.id))
+      if (task.reviewOf) touch(rootOfTask(ledger, task.reviewOf))
     })
   }
 
@@ -131,12 +133,11 @@ export function createRunner({
               const refreshed = await session(sid)
               if (refreshed?.time?.idle !== undefined && (compacted || refreshed.time.idle > (task.previousIdle ?? 0))) {
                 task.previousIdle = refreshed.time.idle
-                await rt.serial(async () => {
-                  const ledger = await state()
+                await store.mutate((ledger, touch) => {
                   const item = taskById(ledger, task.id)
                   if (item) {
                     item.previousIdle = refreshed.time.idle
-                    await ctx.storage.set(ledgerKey, ledger)
+                    touch(parentID)
                   }
                 })
               }
@@ -146,12 +147,11 @@ export function createRunner({
           }
         }
       }
-      await rt.serial(async () => {
-        const ledger = await state()
+      await store.mutate((ledger, touch) => {
         const item = taskById(ledger, task.id)
         item.created = true
         item.status = "queued"
-        await ctx.storage.set(ledgerKey, ledger)
+        touch(parentID)
       })
       tool.signal.throwIfAborted()
       await ctx.session.prompt({
@@ -160,12 +160,11 @@ export function createRunner({
         delivery: "queue",
       })
     } catch (error) {
-      await rt.serial(async () => {
-        const ledger = await state()
+      await store.mutate((ledger, touch) => {
         const item = taskById(ledger, task.id)
         if (item?.attempts === task.attempts && active(item)) {
           markTaskInterrupted(ledger, item)
-          await ctx.storage.set(ledgerKey, ledger)
+          touch(parentID)
         }
       })
       throw error
@@ -229,97 +228,102 @@ export function createRunner({
       !fix ? readProjectContext(root.location.directory) : "",
     ])
     modelRef(routeName(selected.pinned.lead), inventory, "Lead")
+    const freshContextHash = !fix && projectContext ? await store.putContext(projectContext) : null
     let warmPriorScope = null
-    const task = await rt.serial(async () => {
-      tool.signal.throwIfAborted()
-      const [ledger, config] = await Promise.all([state(), prefs()])
-      const record = ledger[parentID]
-      assertLead(record, native, tool.agent)
-      const tasks = record.tasks
-      const repeated = replay(tasks)
-      if (repeated) return repeated
-      const existing = fix ? tasks.find((item) => item.id === input.task_id) : undefined
-      if (fix && !existing) throw new PairError("Select a worker from this session.")
-      // Resolve after permission prompts, in the same serialized section as save().
-      const effectiveEffort = input.effort ?? (existing ? existing.effort : undefined)
-      const workerRoute = resolveWorkerRoute(config, inventory, { effort: effectiveEffort, quick: !!input._quick, fix })
-      if (existing && (!sameModel(existing.route, workerRoute) || existing.note !== record.pinned.workerNote)) {
-        throw new PairError("Worker route or instructions changed. Start a new task instead of continuing the old worker.")
-      }
-      const { key, files, paths, inputs, readPaths = [] } = existing ?? plan.fields
-      if (existing && (reserved(existing) || existing.status === "accepted" || existing.superseded || !existing.created ||
-        existing.attempts !== original.attempts || (input.attempt !== undefined && existing.attempts !== input.attempt))) {
-        throw new PairError("Only a finished, unaccepted native worker can be asked for a fix.")
-      }
-      if ((existing && !sameDirectory(existing.directory, native.location.directory)) ||
-        fileScope(native.location.directory, files).some((path, i) => path !== paths[i]) ||
-        (inputs?.length && fileScope(native.location.directory, inputs).some((path, i) => path !== readPaths[i]))) {
-        throw new PairError("The original worker's filesystem scope changed. Start a newly scoped task.")
-      }
-      const overlap = paths.map((path) => claimed(ledger, path)).find(Boolean) ??
-        allTasks(ledger).find((item) => reserved(item) && item.paths.some((path) => readPaths.includes(path)))
-      if (overlap) throw new PairError(`Files overlap with ${overlap.key}. Wait for that worker.`)
-      if (tasks.filter(active).length >= config.maxParallel) throw new PairError("No free slots. Join one task with pair_wait(task_id) before launching more.")
-      const left = budget(existing ?? { key, fixes: 0 }, tasks, config)
-      if (!left.attemptsLeft) {
-        throw new PairError(`Attempt budget exhausted for ${key} (${config.maxAttempts}/${config.maxAttempts} including initial runs). Stop retrying and resolve with the Lead.`)
-      }
-      if (existing && !left.fixesLeft) throw new PairError(`Fix budget exhausted for ${key}: ${existing.fixes}/${config.maxFixes} repair rounds used, including automatic fixes. Do not retry pair_fix. Inspect pair_result; make a scoped Lead correction and pair_verify, or report the blocker.`)
-
-      // Optional warm-worker continuation across sequential related tasks when context is still lean.
-      const warmPrior = !existing && warmCandidate
-        ? tasks.find((item) => item.id === warmCandidate.id && !item.superseded && !reserved(item))
-        : null
-      const warmSid = warmPrior ? sessionOf(warmPrior) : null
-      const canContinue = !!(warmPrior && warmSession && !busy(warmSession) &&
-        warmSession.parentID === parentID &&
-        sameDirectory(warmPrior.directory, native.location.directory) &&
-        sameModel(warmPrior.route, workerRoute) &&
-        warmPrior.note === record.pinned.workerNote &&
-        warmUsage?.tokens < warmReuseMaxTokens &&
-        !tasks.some((item) => reserved(item) && sessionOf(item) === warmSid))
-
-      const id = `ses_pair${randomUUID().replaceAll("-", "")}`
-      const effectiveContext = canContinue ? warmPrior.projectContext : projectContext
-      const task = existing ?? {
-        id,
-        ...(canContinue ? { sessionID: warmSid, continuedFrom: warmPrior.id, previousIdle: warmSession.time.idle ?? 0 } : {}),
-        ...plan.fields,
-        spec: plan.spec,
-        ...(effectiveContext ? { projectContext: effectiveContext } : {}),
-        ...(input.effort ? { effort: input.effort } : {}),
-        directory: native.location.directory, attempts: 0, fixes: 0, created: canContinue,
-        route: workerRoute, note: record.pinned.workerNote, startedAt: Date.now(),
-        needsReview: plan.fields.review === "independent",
-      }
-      if (canContinue) {
-        warmPrior.superseded = true
-        warmPriorScope = new Set([...(warmPrior.files ?? []), ...(warmPrior.inputs ?? [])])
-      }
-      if (existing) {
-        if (child.parentID !== parentID || busy(child) || !sameDirectory(child.location.directory, task.directory)) {
-          throw new PairError("The original worker is active or no longer belongs to this task.")
+    let launchedID = null
+    let task
+    try {
+      task = await store.mutate(async (ledger, touch) => {
+        tool.signal.throwIfAborted()
+        const config = await prefs()
+        const record = ledger[parentID]
+        assertLead(record, native, tool.agent)
+        const tasks = record.tasks
+        const repeated = replay(tasks)
+        if (repeated) return repeated
+        const existing = fix ? tasks.find((item) => item.id === input.task_id) : undefined
+        if (fix && !existing) throw new PairError("Select a worker from this session.")
+        // Resolve after permission prompts, in the same serialized section as save().
+        const effectiveEffort = input.effort ?? (existing ? existing.effort : undefined)
+        const workerRoute = resolveWorkerRoute(config, inventory, { effort: effectiveEffort, quick: !!input._quick, fix })
+        if (existing && (!sameModel(existing.route, workerRoute) || existing.note !== record.pinned.workerNote)) {
+          throw new PairError("Worker route or instructions changed. Start a new task instead of continuing the old worker.")
         }
-        resetTaskForFix(task, {
-          previousIdle: child.time.idle ?? 0,
-          route: workerRoute,
-          review: input.review,
-          fromAuto: input.fromAuto,
-          effort: input.effort,
-        })
-      } else tasks.push(task)
-      task.messageID = `msg_pair${randomUUID().replaceAll("-", "")}`
-      task.status = "starting"
-      task.attempts++
-      rt.launches.set(task.id, true)
-      try {
-        await ctx.storage.set(ledgerKey, ledger)
-      } catch (error) {
-        rt.launches.delete(task.id)
-        throw error
-      }
-      return task
-    })
+        const { key, files, paths, inputs, readPaths = [] } = existing ?? plan.fields
+        if (existing && (reserved(existing) || existing.status === "accepted" || existing.superseded || !existing.created ||
+          existing.attempts !== original.attempts || (input.attempt !== undefined && existing.attempts !== input.attempt))) {
+          throw new PairError("Only a finished, unaccepted native worker can be asked for a fix.")
+        }
+        if ((existing && !sameDirectory(existing.directory, native.location.directory)) ||
+          fileScope(native.location.directory, files).some((path, i) => path !== paths[i]) ||
+          (inputs?.length && fileScope(native.location.directory, inputs).some((path, i) => path !== readPaths[i]))) {
+          throw new PairError("The original worker's filesystem scope changed. Start a newly scoped task.")
+        }
+        const overlap = paths.map((path) => claimed(ledger, path)).find(Boolean) ??
+          allTasks(ledger).find((item) => reserved(item) && item.paths.some((path) => readPaths.includes(path)))
+        if (overlap) throw new PairError(`Files overlap with ${overlap.key}. Wait for that worker.`)
+        if (tasks.filter(active).length >= config.maxParallel) throw new PairError("No free slots. Join one task with pair_wait(task_id) before launching more.")
+        const left = budget(existing ?? { key, fixes: 0 }, tasks, config)
+        if (!left.attemptsLeft) {
+          throw new PairError(`Attempt budget exhausted for ${key} (${config.maxAttempts}/${config.maxAttempts} including initial runs). Stop retrying and resolve with the Lead.`)
+        }
+        if (existing && !left.fixesLeft) throw new PairError(`Fix budget exhausted for ${key}: ${existing.fixes}/${config.maxFixes} repair rounds used, including automatic fixes. Do not retry pair_fix. Inspect pair_result; make a scoped Lead correction and pair_verify, or report the blocker.`)
+
+        // Optional warm-worker continuation across sequential related tasks when context is still lean.
+        const warmPrior = !existing && warmCandidate
+          ? tasks.find((item) => item.id === warmCandidate.id && !item.superseded && !reserved(item))
+          : null
+        const warmSid = warmPrior ? sessionOf(warmPrior) : null
+        const canContinue = !!(warmPrior && warmSession && !busy(warmSession) &&
+          warmSession.parentID === parentID &&
+          sameDirectory(warmPrior.directory, native.location.directory) &&
+          sameModel(warmPrior.route, workerRoute) &&
+          warmPrior.note === record.pinned.workerNote &&
+          warmUsage?.tokens < warmReuseMaxTokens &&
+          !tasks.some((item) => reserved(item) && sessionOf(item) === warmSid))
+
+        const id = `ses_pair${randomUUID().replaceAll("-", "")}`
+        const effectiveContextHash = canContinue ? (warmPrior.projectContextHash ?? null) : freshContextHash
+        const nextTask = existing ?? {
+          id,
+          ...(canContinue ? { sessionID: warmSid, continuedFrom: warmPrior.id, previousIdle: warmSession.time.idle ?? 0 } : {}),
+          ...plan.fields,
+          spec: plan.spec,
+          ...(effectiveContextHash ? { projectContextHash: effectiveContextHash } : {}),
+          ...(input.effort ? { effort: input.effort } : {}),
+          directory: native.location.directory, attempts: 0, fixes: 0, created: canContinue,
+          route: workerRoute, note: record.pinned.workerNote, startedAt: Date.now(),
+          needsReview: plan.fields.review === "independent",
+        }
+        if (canContinue) {
+          warmPrior.superseded = true
+          delete warmPrior.projectContextHash
+          warmPriorScope = new Set([...(warmPrior.files ?? []), ...(warmPrior.inputs ?? [])])
+        }
+        if (existing) {
+          if (child.parentID !== parentID || busy(child) || !sameDirectory(child.location.directory, nextTask.directory)) {
+            throw new PairError("The original worker is active or no longer belongs to this task.")
+          }
+          resetTaskForFix(nextTask, {
+            previousIdle: child.time.idle ?? 0,
+            route: workerRoute,
+            review: input.review,
+            fromAuto: input.fromAuto,
+            effort: input.effort,
+          })
+        } else tasks.push(nextTask)
+        nextTask.messageID = `msg_pair${randomUUID().replaceAll("-", "")}`
+        nextTask.status = "starting"
+        nextTask.attempts++
+        launchedID = nextTask.id
+        rt.launches.set(nextTask.id, true)
+        touch(parentID)
+        return nextTask
+      })
+    } catch (error) {
+      if (launchedID) rt.launches.delete(launchedID)
+      throw error
+    }
     if (task.replay) return task
     const outlineCandidates = fix
       ? []
@@ -403,12 +407,11 @@ export function createRunner({
     if (tool.agent !== workerAgent || !["scope", "decision", "environment"].includes(reason)) {
       throw new PairError("Only an active worker may report a blocker.")
     }
-    return rt.serial(async () => {
-      const ledger = await state()
+    return store.mutate((ledger, touch) => {
       const task = workerFor(ledger, tool.sessionID)
       if (!task || !active(task)) throw new PairError("Worker is no longer active.")
       task.blocker = reason
-      await ctx.storage.set(ledgerKey, ledger)
+      touch(rootOfTask(ledger, task.id))
       return "Blocker recorded. Stop work and report what the Lead must resolve."
     })
   }

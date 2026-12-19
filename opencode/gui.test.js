@@ -241,7 +241,7 @@ test("bundled server.js is fresh relative to source modules and omits legacy pai
   const bundlePath = join(dir, "server.js")
   const bundleStat = statSync(bundlePath)
   const sources = [
-    "plugin.js", "setup.js", "coordinator.js", "ledger.js", "yield.js", "runner.js",
+    "plugin.js", "setup.js", "coordinator.js", "ledger.js", "store.js", "yield.js", "runner.js",
     "verify.js", "batch.js", "contract.js", "policy.js", "changes.js", "shaping.js",
     "symbols.js", "context.js", "prompts.js", "rpc.js",
   ]

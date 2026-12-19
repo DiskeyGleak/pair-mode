@@ -74,7 +74,7 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
   })
 
   await ctx.session.hook("context", async (event) => {
-    const ledger = await pair.state()
+    const ledger = await pair.readState()
     const root = ledger[event.sessionID]
     const task = workerFor(ledger, event.sessionID)
     if (task || managed(event.agent)) {
@@ -86,9 +86,10 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
       for (const name of Object.keys(event.tools)) {
         if (!allowed.has(name)) delete event.tools[name]
       }
+      const projectContext = await pair.taskContext(task)
       event.system.push({
         type: "text",
-        text: task.reviewOf ? reviewerPromptText(task.projectContext) : workerPrompt(task.note, task.projectContext),
+        text: task.reviewOf ? reviewerPromptText(projectContext) : workerPrompt(task.note, projectContext),
       })
       return
     }
@@ -125,7 +126,7 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
   })
 
   await ctx.tool.hook("execute.before", async (event) => {
-    const ledger = await pair.state()
+    const ledger = await pair.readState()
     const task = workerFor(ledger, event.sessionID)
     if (task?.reviewOf || event.agent === reviewerAgent) {
       if (!task?.reviewOf || !active(task) || event.agent !== reviewerAgent || !reviewerTools.has(event.tool)) {
@@ -180,7 +181,7 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
     let native, latest
     try {
       native = await pair.rootSession(event.sessionID)
-      latest = await pair.state()
+      latest = await pair.readState()
       pair.assertLead(latest[event.sessionID], native, event.agent)
     } catch (error) {
       if (error instanceof PairError) deny(error.message)
@@ -214,7 +215,7 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
       return
     }
     if (event.agent === "plan" || event.codemode || !["read", "shell", "grep", "glob"].includes(event.tool)) return
-    const ledger = await pair.state()
+    const ledger = await pair.readState()
     if (!ledger[event.sessionID]?.enabled) return
     const preview = outputs.compact(event)
     if (preview !== event.result) event.result = preview
@@ -225,7 +226,7 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
 
   await ctx.permission.hook("evaluate", async (event) => {
     if (event.action !== "edit") return
-    const ledger = await pair.state()
+    const ledger = await pair.readState()
     const task = workerFor(ledger, event.sessionID)
     if (!task && !managed(event.agent)) {
       const root = ledger[event.sessionID]
@@ -253,7 +254,7 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
 
   await ctx.session.hook("compaction", async (event) => {
     seenReads.delete(event.sessionID)
-    const ledger = await pair.state()
+    const ledger = await pair.readState()
     if (ledger[event.sessionID]?.enabled && Array.isArray(event.system)) {
       event.system.push({
         type: "text",
@@ -291,7 +292,7 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
     registerTool(editor, "pair_output", "Expand a recent Pair preview in this session without rerunning the tool. Use returned offset to continue. This is a snapshot, not current file state.", object({
       id: string, offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 16000 },
     }, ["id"]), async (input, tool) => {
-      const [root, ledger] = await Promise.all([pair.rootSession(tool.sessionID), pair.state()])
+      const [root, ledger] = await Promise.all([pair.rootSession(tool.sessionID), pair.readState()])
       pair.assertLead(ledger[tool.sessionID], root, tool.agent)
       return outputs.expand(tool.sessionID, input)
     })

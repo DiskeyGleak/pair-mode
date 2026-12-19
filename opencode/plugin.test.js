@@ -307,3 +307,35 @@ test("execute.after triggers Lead compaction on completed batch/accept and /pair
   assert.equal(bad.__rpcError, true)
   assert.equal(bad.tag, "rejected")
 })
+
+
+test("session.context hook hydrates deduplicated .pair/context.md for active workers with zero steady-state storage reads", async (t) => {
+  const { directory, ctx, hooks, tools, sessions, callRpc, toolCtx } = await pluginFixture(t)
+  const { mkdirSync } = await import("node:fs")
+  mkdirSync(join(directory, ".pair"), { recursive: true })
+  const ctxText = "# Deduplicated Project Context\nUse strict types."
+  writeFileSync(join(directory, ".pair", "context.md"), ctxText, "utf8")
+  writeFileSync(join(directory, "a.py"), "x = 1\n")
+  await callRpc("setEnabled", { sessionID: "sesA", enabled: true })
+
+  const del = JSON.parse((await tools.get("pair_delegate").execute({
+    task_key: "ctx-check", files: ["a.py"], spec: "Update a.py",
+  }, toolCtx())).content)
+  sessions.get(del.id).time.busy = 999
+
+  let storageReads = 0
+  const origGet = ctx.storage.get
+  ctx.storage.get = (key) => { storageReads++; return origGet(key) }
+
+  const ev = {
+    sessionID: del.id,
+    agent: workerAgent,
+    model: { providerID: "p", id: "worker", variant: "high" },
+    tools: { read: {}, edit: {}, subagent: {} },
+    system: [],
+  }
+  await hooks.session.get("context")(ev)
+  assert.equal(storageReads, 0)
+  assert.equal("subagent" in ev.tools, false)
+  assert.match(ev.system[0].text, /# Deduplicated Project Context/)
+})
