@@ -44,19 +44,57 @@ function pythonHeader(lines, start, offset) {
       const ch = line[j]
       if (quote) {
         if (ch === "\\") { header += line.slice(j, j + 2); j++; continue }
-        if (ch === quote) quote = ""
+        if (quote.length === 3 ? line.startsWith(quote, j) : ch === quote) {
+          header += quote
+          j += quote.length - 1
+          quote = ""
+          continue
+        }
       } else if (ch === "#") break
-      else if (ch === "'" || ch === '"') quote = ch
-      else if ("([{".includes(ch)) depth++
+      else if (ch === "'" || ch === '"') {
+        if (line.startsWith(ch.repeat(3), j)) {
+          quote = ch.repeat(3)
+          header += quote
+          j += 2
+          continue
+        }
+        quote = ch
+      } else if ("([{".includes(ch)) depth++
       else if (")]}".includes(ch)) depth--
-      else if (ch === ":" && depth === 0) return header.trim()
+      else if (ch === ":" && depth === 0) return { text: header.trim(), endLine: i }
       header += ch
       if (header.length > 2000) return null
     }
-    if (!depth || quote) return null
+    if (quote.length === 1 || (!depth && !quote)) return null
     header += " "
   }
   return null
+}
+
+// Track triple-quoted string literals so unindented docstring lines inside a
+// Python class body never reset the owning class scope.
+function updateTripleQuote(line, state) {
+  let triple = state
+  let single = ""
+  for (let j = 0; j < line.length; j++) {
+    const ch = line[j]
+    if (triple) {
+      if (ch === "\\") { j++; continue }
+      if (line.startsWith(triple, j)) { triple = ""; j += 2 }
+      continue
+    }
+    if (single) {
+      if (ch === "\\") { j++; continue }
+      if (ch === single) single = ""
+      continue
+    }
+    if (ch === "#") break
+    if (ch === "'" || ch === '"') {
+      if (line.startsWith(ch.repeat(3), j)) { triple = ch.repeat(3); j += 2 }
+      else single = ch
+    }
+  }
+  return triple
 }
 
 export function extractOutline(file, text, query = "") {
@@ -67,24 +105,36 @@ export function extractOutline(file, text, query = "") {
   const all = []
   let owner = ""
   let memberIndent = 0
+  let inTriple = ""
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     if (lang === "python") {
+      if (inTriple) {
+        inTriple = updateTripleQuote(line, inTriple)
+        continue
+      }
       if (/^[^\s#]/.test(line)) {
         owner = ""
         memberIndent = 0
       }
       if (owner && !memberIndent && /^\s+[^#\s]/.test(line)) memberIndent = line.search(/\S/)
       const match = /^([ \t]*)(class|(?:async\s+)?def)\s+([A-Za-z_]\w*)/.exec(line)
-      if (!match || (match[1] && (!owner || match[1].length !== memberIndent))) continue
+      if (!match || (match[1] && (!owner || match[1].length !== memberIndent))) {
+        inTriple = updateTripleQuote(line, inTriple)
+        continue
+      }
       const [, indent, kind, name] = match
-      const header = pythonHeader(lines, i, match[0].length - name.length)
-      const sig = header?.replace(/\s+/g, " ") ?? `${name}(…)`
+      const parsed = pythonHeader(lines, i, match[0].length - name.length)
+      const sig = parsed?.text.replace(/\s+/g, " ") ?? `${name}(…)`
       const label = indent ? `${owner}.` : kind === "class" ? "class " : ""
       const priority = !name.startsWith("_") || name === "__init__"
       const width = priority ? 360 : 110
       all.push({ line: i + 1, text: `L${i + 1}: ${label}${sig.length > width ? sig.slice(0, width - 1) + "…" : sig}`, priority })
-      if (!indent && kind === "class") owner = name
+      if (!indent && kind === "class") {
+        owner = name
+        memberIndent = 0
+      }
+      if (parsed && parsed.endLine > i) i = parsed.endLine
       continue
     }
     for (const regex of matchers) {

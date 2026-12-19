@@ -2,11 +2,45 @@
 import { Plugin } from "@opencode/plugin";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
 
-// coordinator.js
-import { randomUUID } from "node:crypto";
-import { open as open3 } from "node:fs/promises";
-import { relative as relative3 } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+// rpc.js
+import { Rpc } from "@opencode/plugin/rpc";
+var object = (properties, required = Object.keys(properties)) => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false
+});
+var string = { type: "string" };
+var integer = { type: "integer" };
+var boolean = { type: "boolean" };
+var output = { type: "object" };
+var errors = { rejected: object({ message: string }) };
+var Pair = Rpc.define({
+  id: "pair-mode",
+  methods: {
+    status: { input: object({ sessionID: string }), output, errors },
+    setEnabled: { input: object({ sessionID: string, enabled: boolean }), output, errors },
+    settings: { input: object({}), output, errors },
+    prompts: { input: object({ sessionID: string }, []), output, errors },
+    save: {
+      input: object({
+        revision: integer,
+        defaultReview: { type: "string", enum: ["lead", "auto", "independent"] },
+        lead: string,
+        worker: string,
+        reviewer: string,
+        leadNote: string,
+        workerNote: string,
+        maxParallel: integer,
+        maxAttempts: integer,
+        maxFixes: integer
+      }, ["revision", "lead", "worker", "leadNote", "workerNote", "maxParallel", "maxAttempts", "maxFixes"]),
+      output,
+      errors
+    }
+  },
+  events: {}
+});
 
 // policy.js
 import { realpathSync, statSync } from "node:fs";
@@ -62,8 +96,14 @@ function settings(input = {}) {
   }
   return result;
 }
-function isThirdPartyPath(directory, input) {
-  const candidates = [input?.filePath, input?.file_path, input?.path, input?.pattern].filter((value) => typeof value === "string" && value.trim());
+function isThirdPartyPath(directory, input, tool) {
+  const candidates = [
+    input?.filePath,
+    input?.file_path,
+    input?.path,
+    input?.include,
+    ...tool === "grep" ? [] : [input?.pattern]
+  ].filter((value) => typeof value === "string" && value.trim());
   for (const raw of candidates) {
     const normalized = raw.replaceAll("\\", "/");
     const parts = normalized.split("/");
@@ -164,25 +204,6 @@ function editInput(input) {
     replaceAll: input?.replaceAll ?? input?.replace_all
   };
 }
-function leadPatchInput(input) {
-  const lines2 = typeof input?.patchText === "string" ? input.patchText.trimEnd().split(/\r?\n/) : void 0;
-  if (!lines2 || lines2[0] !== "*** Begin Patch" || lines2.at(-1) !== "*** End Patch" || !lines2[1]?.startsWith("*** Update File: ") || !/^@@(?: |$)/.test(lines2[2] ?? "")) return {};
-  const before = [];
-  const after = [];
-  let closed = false;
-  for (const line of lines2.slice(3, -1)) {
-    if (line === "*** End of File") continue;
-    if (line.startsWith(" ")) {
-      closed ||= before.length > 0;
-    } else if (!closed && line.startsWith("-") && !after.length) {
-      before.push(line.slice(1));
-    } else if (!closed && line.startsWith("+") && before.length) {
-      after.push(line.slice(1));
-    } else return {};
-  }
-  if (!before.length) return {};
-  return { file: lines2[1].slice("*** Update File: ".length), before: before.join("\n"), after: after.join("\n") };
-}
 function patchFiles(input, lead) {
   if (typeof input?.patchText !== "string") return [];
   const paths = [];
@@ -201,16 +222,18 @@ function leadFiles(tool, input) {
   if (tool === "edit" || tool === "write") return [editInput(input).file];
   return [];
 }
-function exactReplacement({ before, after, replaceAll }) {
-  return !replaceAll && typeof before === "string" && before.length > 0 && typeof after === "string" && before !== after;
-}
 
 // contract.js
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { basename as basename2, dirname as dirname2, join, relative as relative2, resolve as resolve2 } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 var isPythonTestFile = (file) => /(?:^|[\\/])(?:test_[^\\/]+|[^\\/]+_test)\.py$/i.test(file);
+var normCompare = (value) => {
+  const clean = value.replaceAll("\\", "/").replace(/^\.\//, "");
+  return process.platform === "win32" ? clean.toLowerCase() : clean;
+};
 function discoverPythonTests(directory, files, { includePending = false } = {}) {
   const found = /* @__PURE__ */ new Set();
   for (const file of files) {
@@ -224,7 +247,9 @@ function discoverPythonTests(directory, files, { includePending = false } = {}) 
     const stem = basename2(file).replace(/\.py$/i, "");
     const candidates = [
       dir === "." ? `test_${stem}.py` : join(dir, `test_${stem}.py`),
-      join("tests", `test_${stem}.py`)
+      dir === "." ? `${stem}_test.py` : join(dir, `${stem}_test.py`),
+      join("tests", `test_${stem}.py`),
+      join("tests", `${stem}_test.py`)
     ];
     for (const candidate of candidates) {
       const normalized = candidate.replaceAll("\\", "/");
@@ -236,20 +261,25 @@ function discoverPythonTests(directory, files, { includePending = false } = {}) 
 function uncoveredTests(tests, catalog, checks, directory) {
   const base = catalog.get("python-tests");
   const covered = /* @__PURE__ */ new Set();
+  const sameExe = (a, b) => {
+    if (normCompare(a) === normCompare(b)) return true;
+    if (!directory || !/[\\/]/.test(a) || !/[\\/]/.test(b)) return false;
+    return normCompare(relative2(resolve2(directory, a), resolve2(directory, b))) === "";
+  };
   for (const name of checks) {
     if (name === "python-tests") continue;
     const cmd = catalog.get(name);
     if (!cmd || cmd.length <= base.length) continue;
-    if (cmd[0] !== base[0] && (!directory || !/[\\/]/.test(cmd[0]) || !/[\\/]/.test(base[0]) || relative2(resolve2(directory, cmd[0]), resolve2(directory, base[0])) !== "")) continue;
+    if (!sameExe(cmd[0], base[0])) continue;
     if (!base.slice(1).every((part, i) => cmd[i + 1] === part)) continue;
     const targets = cmd.slice(base.length);
     if (targets.some((arg) => arg.startsWith("-") || arg === "discover")) continue;
     for (const arg of targets) {
-      if (arg.endsWith(".py")) covered.add(arg.replaceAll("\\", "/").replace(/^\.\//, ""));
-      else if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(arg)) covered.add(arg.replaceAll(".", "/") + ".py");
+      if (/\.py$/i.test(arg)) covered.add(normCompare(arg));
+      else if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(arg)) covered.add(normCompare(arg.replaceAll(".", "/") + ".py"));
     }
   }
-  return tests.filter((name) => !covered.has(name.replaceAll("\\", "/").replace(/^\.\//, "")));
+  return tests.filter((name) => !covered.has(normCompare(name)));
 }
 function checkVector(name, catalog, files, directory, { includePending = false, checks = [] } = {}) {
   const argv = catalog.get(name);
@@ -265,6 +295,18 @@ function checkVector(name, catalog, files, directory, { includePending = false, 
     return [...argv, ...tests];
   }
   return argv;
+}
+function staticCheckConfig(catalog, checks = [], files = []) {
+  const python = files.filter((file) => /\.py$/i.test(file));
+  return digest(checks.map((name) => {
+    const argv = catalog.get(name);
+    if (!argv) return null;
+    if (name === "python-syntax") return [...argv, ...python];
+    if (name === "python-tests") {
+      return [argv, checks.filter((other) => other !== "python-tests").map((other) => catalog.get(other) ?? null)];
+    }
+    return argv;
+  }));
 }
 var digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function commands(options = {}) {
@@ -325,8 +367,10 @@ function contract(input, directory, catalog, checkFor = {}, defaultReview = "lea
       selected.push("python-syntax");
     }
     for (const file of files) {
-      const path = basename2(file);
-      const name = checkFor[path] ?? checkFor[path.replace(/^test_/, "")];
+      const rel = file.replaceAll("\\", "/");
+      const base = basename2(file);
+      const stripped = base.replace(/^test_/, "").replace(/_test(\.py)$/i, "$1");
+      const name = checkFor[rel] ?? checkFor[base] ?? checkFor[stripped];
       if (typeof name !== "string" || selected.includes(name)) continue;
       if (!catalog.has(name)) throw new PairError(`Unknown configured check: ${name}.`);
       selected.push(name);
@@ -336,7 +380,7 @@ function contract(input, directory, catalog, checkFor = {}, defaultReview = "lea
     }
     if (selected.length > 8) throw new PairError("Choose up to eight named checks explicitly for this scope.");
   }
-  const checkConfig = digest(selected.map((name) => checkVector(name, catalog, files, directory, { includePending: true, checks: selected })));
+  const checkConfig = staticCheckConfig(catalog, selected, files);
   const fingerprint = digest({ key, paths, readPaths, checks: selected, checkConfig, spec, review });
   return { spec, fields: { key, files, paths, inputs, readPaths, checks: selected, checkConfig, request, fingerprint, review } };
 }
@@ -381,220 +425,79 @@ async function runCheck(ctx, tool, name, argv, directory) {
   });
   tool.signal.throwIfAborted();
   const start = Date.now();
-  const signal = AbortSignal.any([tool.signal, AbortSignal.timeout(12e4)]);
-  return new Promise((resolve3) => {
-    const child = spawn(argv[0], argv.slice(1), {
-      cwd: directory,
-      shell: false,
-      windowsHide: true,
-      signal,
-      killSignal: "SIGKILL",
-      stdio: ["ignore", "pipe", "pipe"]
-    });
+  const timeout = AbortSignal.timeout(12e4);
+  const signal = AbortSignal.any([tool.signal, timeout]);
+  return new Promise((done) => {
+    let settled = false;
+    let errorTimer = null;
     let error = null;
-    const hash = createHash("sha256");
-    let remaining = 4096;
+    const stdoutHash = createHash("sha256");
+    const stderrHash = createHash("sha256");
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let tail = "";
     const maxTail = 2048;
-    for (const stream of [child.stdout, child.stderr]) {
+    const appendTail = (raw) => {
+      const text = stripAnsi(raw);
+      if (text) tail = (tail + text).slice(-maxTail);
+    };
+    const finish = (code, killed) => {
+      if (settled) return;
+      settled = true;
+      if (errorTimer) clearTimeout(errorTimer);
+      appendTail(stdoutDecoder.end());
+      appendTail(stderrDecoder.end());
+      const problem = timeout.aborted && !tool.signal.aborted ? "timeout" : signal.aborted ? "stopped" : error || killed;
+      const zeroTests = name === "python-tests" && code === 0 && !problem && /\bRan 0 tests?\b/.test(tail);
+      const effectiveCode = zeroTests ? 1 : code;
+      const excerpt = effectiveCode !== 0 && tail.trim() ? zeroTests ? `${tail.trim()}
+[Pair] python-tests executed 0 tests; add unittest.TestCase test methods.` : tail.trim() : zeroTests ? "[Pair] python-tests executed 0 tests; add unittest.TestCase test methods." : void 0;
+      done({
+        name,
+        code: effectiveCode,
+        ms: Date.now() - start,
+        ...problem ? { error: problem } : {},
+        ...effectiveCode !== 0 ? {
+          fingerprint: zeroTests ? digest([name, "no-tests"]) : digest([name, effectiveCode, stdoutHash.digest("hex"), stderrHash.digest("hex")])
+        } : {},
+        ...excerpt ? { output: excerpt } : {}
+      });
+    };
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        cwd: directory,
+        shell: false,
+        windowsHide: true,
+        signal,
+        killSignal: "SIGKILL",
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    } catch (issue) {
+      error = issue.code || "error";
+      finish(null, null);
+      return;
+    }
+    const attach = (stream, hash, decoder) => {
+      let remaining = 4096;
       stream.on("data", (chunk) => {
         const part = chunk.subarray(0, remaining);
         if (part.length) hash.update(part);
         remaining -= part.length;
-        const text = stripAnsi(chunk.toString("utf8"));
-        if (text) {
-          tail = (tail + text).slice(-maxTail);
-        }
+        appendTail(decoder.write(chunk));
       });
-    }
+    };
+    attach(child.stdout, stdoutHash, stdoutDecoder);
+    attach(child.stderr, stderrHash, stderrDecoder);
     child.on("error", (issue) => {
       error = issue.code || "error";
+      if (!settled && !errorTimer) {
+        errorTimer = setTimeout(() => finish(null, null), 100);
+        errorTimer.unref?.();
+      }
     });
-    child.once("close", (code, killed) => {
-      const problem = signal.aborted ? "stopped" : error || killed;
-      const excerpt = code !== 0 && tail.trim() ? tail.trim() : void 0;
-      resolve3({
-        name,
-        code,
-        ms: Date.now() - start,
-        ...problem ? { error: problem } : {},
-        ...code !== 0 ? { fingerprint: digest([name, code, hash.digest("hex")]) } : {},
-        ...excerpt ? { output: excerpt } : {}
-      });
-    });
+    child.once("close", (code, killed) => finish(code, killed));
   });
-}
-
-// changes.js
-import { open } from "node:fs/promises";
-var snapshots = /* @__PURE__ */ new Map();
-var maxBytes = 512 * 1024;
-async function snapshot(task) {
-  let remaining = maxBytes;
-  const contents = [];
-  for (const [index, file] of task.files.entries()) {
-    let handle;
-    try {
-      const [path] = fileScope(task.directory, [file]);
-      if (path !== task.paths[index]) throw new Error("Scope changed");
-      handle = await open(path, "r");
-      const { size } = await handle.stat();
-      if (size > remaining) throw new Error("Too large");
-      remaining -= size;
-      const buffer = Buffer.alloc(size + 1);
-      const { bytesRead } = await handle.read(buffer);
-      if (bytesRead !== size || buffer.subarray(0, size).includes(0)) throw new Error("Not stable text");
-      contents.push(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, size)));
-    } catch (error) {
-      contents.push(error.code === "ENOENT" ? null : void 0);
-    } finally {
-      await handle?.close();
-    }
-  }
-  return contents;
-}
-async function capture(task, spec) {
-  const before = await snapshot(task);
-  if (snapshots.size >= 32) snapshots.delete(snapshots.keys().next().value);
-  snapshots.set(task.id, { before, reviewed: null, spec });
-}
-async function captureReview(task) {
-  const reviewed = await snapshot(task);
-  const existing = snapshots.get(task.id);
-  if (existing) {
-    existing.reviewed = reviewed;
-  } else {
-    if (snapshots.size >= 32) snapshots.delete(snapshots.keys().next().value);
-    snapshots.set(task.id, { before: null, reviewed, spec: task.spec });
-  }
-}
-var forget = (id) => snapshots.delete(id);
-var originalBrief = (id) => snapshots.get(id)?.spec;
-async function requiresReview(task) {
-  if (task.needsReview || task.review === "independent") return true;
-  if (task.review !== "auto") return false;
-  const delta = await changes(task, 0);
-  const code = delta.files?.filter(({ file }) => !/\.(md|txt|rst)$/i.test(file));
-  if (!code || code.some(({ unavailable }) => unavailable)) return true;
-  const churn = code.reduce((sum, { added, removed }) => sum + added + removed, 0);
-  const hasBehavioralCheck2 = (task.checks ?? []).some((name) => name !== "python-syntax");
-  return code.length >= 4 || churn >= 150 || !hasBehavioralCheck2 && churn >= 80;
-}
-function unique(lines2) {
-  const positions = /* @__PURE__ */ new Map();
-  lines2.forEach((line, i) => positions.set(line, positions.has(line) ? -1 : i));
-  return positions;
-}
-function hunks(a, b) {
-  const left = unique(a), right = unique(b);
-  const gaps = [];
-  let start = 0, next = 0;
-  function gap(end, stop) {
-    while (start < end && next < stop && a[start] === b[next]) {
-      start++;
-      next++;
-    }
-    while (start < end && next < stop && a[end - 1] === b[stop - 1]) {
-      end--;
-      stop--;
-    }
-    if (start !== end || next !== stop) gaps.push({ start, next, end, stop });
-  }
-  for (let i = 0; i < a.length; i++) {
-    const j = right.get(a[i]);
-    if (left.get(a[i]) !== i || !(j >= next)) continue;
-    gap(i, j);
-    start = i + 1;
-    next = j + 1;
-  }
-  gap(a.length, b.length);
-  return gaps;
-}
-var lines = (text) => text?.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-var range = (start, length) => `${length ? start + 1 : start},${length}`;
-var show = (prefix, items) => items.map((line) => prefix + line + (line.endsWith("\n") ? "" : "\n\\ No newline at end of file\n")).join("");
-async function diffAgainst(task, baseline, limit = 3e3) {
-  if (!baseline) return { unavailable: true };
-  const current = await snapshot(task);
-  const files = [];
-  let diff = "", truncated = false;
-  for (const [i, file] of task.files.entries()) {
-    const old = baseline[i], now = current[i];
-    if (old === void 0 || now === void 0) {
-      files.push({ file, unavailable: true });
-      continue;
-    }
-    if (old === now) continue;
-    const a = lines(old), b = lines(now);
-    const edits = hunks(a, b);
-    const stat = {
-      file,
-      added: 0,
-      removed: 0,
-      ...old === null ? { created: true } : {},
-      ...now === null ? { deleted: true } : {},
-      ranges: []
-    };
-    files.push(stat);
-    const append = (text) => {
-      const space = limit - diff.length;
-      if (text.length > space) truncated = true;
-      diff += text.slice(0, space);
-    };
-    append(`--- ${old === null ? "/dev/null" : "a/" + file}
-+++ ${now === null ? "/dev/null" : "b/" + file}
-`);
-    for (const [j, { start, next, end, stop }] of edits.entries()) {
-      stat.added += stop - next;
-      stat.removed += end - start;
-      if (stat.ranges.length < 12) {
-        const lineStart = next + 1;
-        const lineEnd = Math.max(lineStart, stop);
-        stat.ranges.push(lineStart === lineEnd ? `L${lineStart}` : `L${lineStart}-${lineEnd}`);
-      }
-      const pre = Math.min(2, j ? Math.floor((start - edits[j - 1].end) / 2) : start);
-      const post = Math.min(2, j + 1 < edits.length ? Math.ceil((edits[j + 1].start - end) / 2) : a.length - end);
-      if (diff.length === limit) {
-        truncated = true;
-        continue;
-      }
-      append(`@@ -${range(start - pre, end - start + pre + post)} +${range(next - pre, stop - next + pre + post)} @@
-`);
-      append(show(" ", a.slice(start - pre, start)) + show("-", a.slice(start, end)) + show("+", b.slice(next, stop)) + show(" ", a.slice(end, end + post)));
-    }
-  }
-  return { files, diff, truncated };
-}
-async function changes(task, limit = 3e3) {
-  const base = snapshots.get(task.id);
-  if (!base?.before) return { unavailable: true };
-  const result = await diffAgainst(task, base.before, limit);
-  if (result.unavailable) return result;
-  return {
-    files: result.files.map(({ file, added, removed, unavailable }) => unavailable ? { file, unavailable } : { file, added, removed }),
-    diff: result.diff,
-    truncated: result.truncated
-  };
-}
-async function reviewDelta(task, incremental = false, inlineLimit = 4e3) {
-  const base = snapshots.get(task.id);
-  const baseline = incremental && base?.reviewed ? base.reviewed : base?.before;
-  const delta = await diffAgainst(task, baseline, inlineLimit);
-  if (delta.unavailable) return { mode: "unavailable", incremental: false, files: task.files };
-  const largeNewFile = delta.files.some((item) => item.created && item.added > 120);
-  if (!delta.truncated && !largeNewFile && delta.diff.length <= inlineLimit) {
-    return {
-      mode: "inline",
-      incremental: !!(incremental && base?.reviewed),
-      files: delta.files,
-      diff: delta.diff
-    };
-  }
-  return {
-    mode: "stat",
-    incremental: !!(incremental && base?.reviewed),
-    files: delta.files
-  };
 }
 
 // prompts.js
@@ -659,7 +562,7 @@ function reviewerPromptText(projectContext = "") {
 }
 
 // symbols.js
-import { open as open2 } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { extname } from "node:path";
 var MIN_BYTES = 8 * 1024;
 var MAX_BYTES = 256 * 1024;
@@ -702,19 +605,65 @@ function pythonHeader(lines2, start, offset) {
           j++;
           continue;
         }
-        if (ch === quote) quote = "";
+        if (quote.length === 3 ? line.startsWith(quote, j) : ch === quote) {
+          header += quote;
+          j += quote.length - 1;
+          quote = "";
+          continue;
+        }
       } else if (ch === "#") break;
-      else if (ch === "'" || ch === '"') quote = ch;
-      else if ("([{".includes(ch)) depth++;
+      else if (ch === "'" || ch === '"') {
+        if (line.startsWith(ch.repeat(3), j)) {
+          quote = ch.repeat(3);
+          header += quote;
+          j += 2;
+          continue;
+        }
+        quote = ch;
+      } else if ("([{".includes(ch)) depth++;
       else if (")]}".includes(ch)) depth--;
-      else if (ch === ":" && depth === 0) return header.trim();
+      else if (ch === ":" && depth === 0) return { text: header.trim(), endLine: i };
       header += ch;
       if (header.length > 2e3) return null;
     }
-    if (!depth || quote) return null;
+    if (quote.length === 1 || !depth && !quote) return null;
     header += " ";
   }
   return null;
+}
+function updateTripleQuote(line, state) {
+  let triple = state;
+  let single = "";
+  for (let j = 0; j < line.length; j++) {
+    const ch = line[j];
+    if (triple) {
+      if (ch === "\\") {
+        j++;
+        continue;
+      }
+      if (line.startsWith(triple, j)) {
+        triple = "";
+        j += 2;
+      }
+      continue;
+    }
+    if (single) {
+      if (ch === "\\") {
+        j++;
+        continue;
+      }
+      if (ch === single) single = "";
+      continue;
+    }
+    if (ch === "#") break;
+    if (ch === "'" || ch === '"') {
+      if (line.startsWith(ch.repeat(3), j)) {
+        triple = ch.repeat(3);
+        j += 2;
+      } else single = ch;
+    }
+  }
+  return triple;
 }
 function extractOutline(file, text, query = "") {
   const lang = languageFor(file);
@@ -724,24 +673,36 @@ function extractOutline(file, text, query = "") {
   const all = [];
   let owner = "";
   let memberIndent = 0;
+  let inTriple = "";
   for (let i = 0; i < lines2.length; i++) {
     const line = lines2[i];
     if (lang === "python") {
+      if (inTriple) {
+        inTriple = updateTripleQuote(line, inTriple);
+        continue;
+      }
       if (/^[^\s#]/.test(line)) {
         owner = "";
         memberIndent = 0;
       }
       if (owner && !memberIndent && /^\s+[^#\s]/.test(line)) memberIndent = line.search(/\S/);
       const match = /^([ \t]*)(class|(?:async\s+)?def)\s+([A-Za-z_]\w*)/.exec(line);
-      if (!match || match[1] && (!owner || match[1].length !== memberIndent)) continue;
+      if (!match || match[1] && (!owner || match[1].length !== memberIndent)) {
+        inTriple = updateTripleQuote(line, inTriple);
+        continue;
+      }
       const [, indent, kind, name] = match;
-      const header = pythonHeader(lines2, i, match[0].length - name.length);
-      const sig = header?.replace(/\s+/g, " ") ?? `${name}(\u2026)`;
+      const parsed = pythonHeader(lines2, i, match[0].length - name.length);
+      const sig = parsed?.text.replace(/\s+/g, " ") ?? `${name}(\u2026)`;
       const label = indent ? `${owner}.` : kind === "class" ? "class " : "";
       const priority = !name.startsWith("_") || name === "__init__";
       const width = priority ? 360 : 110;
       all.push({ line: i + 1, text: `L${i + 1}: ${label}${sig.length > width ? sig.slice(0, width - 1) + "\u2026" : sig}`, priority });
-      if (!indent && kind === "class") owner = name;
+      if (!indent && kind === "class") {
+        owner = name;
+        memberIndent = 0;
+      }
+      if (parsed && parsed.endLine > i) i = parsed.endLine;
       continue;
     }
     for (const regex of matchers) {
@@ -780,7 +741,7 @@ async function symbolMap(directory, files, { minimum = MIN_BYTES, query = "" } =
     let handle;
     try {
       const [path] = fileScope(directory, [file]);
-      handle = await open2(path, "r");
+      handle = await open(path, "r");
       const { size } = await handle.stat();
       if (size < minimum || size > MAX_BYTES) continue;
       const buffer = Buffer.alloc(size);
@@ -808,9 +769,11 @@ async function symbolMap(directory, files, { minimum = MIN_BYTES, query = "" } =
 // context.js
 function lastInputUsage(info) {
   const valid = (n) => Number.isSafeInteger(n) && n >= 0;
-  const usage2 = (input, read = 0, write = 0) => {
-    if (![input, read, write].every(valid)) return void 0;
-    const tokens = input + read + write;
+  const usage2 = (input, read, write) => {
+    const r = read ?? 0;
+    const w = write ?? 0;
+    if (![input, r, w].every(valid)) return void 0;
+    const tokens = input + r + w;
     return tokens > 0 && valid(tokens) ? tokens : void 0;
   };
   if (!Array.isArray(info)) {
@@ -828,44 +791,138 @@ function lastInputUsage(info) {
   return void 0;
 }
 
-// coordinator.js
+// ledger.js
+import { realpathSync as realpathSync2 } from "node:fs";
+import { open as open2 } from "node:fs/promises";
+import { relative as relative3, resolve as resolve3 } from "node:path";
 var ledgerKey = "sessions-v1";
-var runtimeKey = /* @__PURE__ */ Symbol.for("pair-mode.opencode.coordinator");
-var runtime = globalThis[runtimeKey] ??= { launches: /* @__PURE__ */ new Map(), tail: Promise.resolve() };
-var { launches } = runtime;
-var checking = runtime.checking ??= /* @__PURE__ */ new Set();
-var toggling = runtime.toggling ??= /* @__PURE__ */ new Set();
-runtime.checkTail ??= Promise.resolve();
-var checkOutputs = runtime.checkOutputs ??= /* @__PURE__ */ new Map();
-function serial(job) {
-  const result = runtime.tail.then(job);
-  runtime.tail = result.catch(() => {
-  });
-  return result;
+var MAX_CHECK_OUTPUTS = 64;
+var runtimeKey = /* @__PURE__ */ Symbol.for("pair-mode.opencode.coordinator.v2");
+var registry = globalThis[runtimeKey] ??= {
+  launches: /* @__PURE__ */ new Map(),
+  checking: /* @__PURE__ */ new Set(),
+  toggling: /* @__PURE__ */ new Set(),
+  workspaces: /* @__PURE__ */ new Map()
+};
+function workspaceKey(directory) {
+  let resolved;
+  try {
+    resolved = realpathSync2.native(resolve3(directory));
+  } catch {
+    resolved = resolve3(directory);
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
-function checkSerial(job) {
-  const result = runtime.checkTail.then(job);
-  runtime.checkTail = result.catch(() => {
-  });
-  return result;
+function getWorkspaceQueues(directory) {
+  const key = workspaceKey(directory);
+  let ws = registry.workspaces.get(key);
+  if (!ws) {
+    ws = {
+      tail: Promise.resolve(),
+      checkTail: Promise.resolve(),
+      checkOutputs: /* @__PURE__ */ new Map()
+    };
+    registry.workspaces.set(key, ws);
+  }
+  return ws;
+}
+function getRuntime(directory) {
+  const ws = getWorkspaceQueues(directory);
+  return {
+    launches: registry.launches,
+    checking: registry.checking,
+    toggling: registry.toggling,
+    checkOutputs: ws.checkOutputs,
+    serial(job) {
+      const result = ws.tail.then(job);
+      ws.tail = result.catch(() => {
+      });
+      return result;
+    },
+    checkSerial(job) {
+      const result = ws.checkTail.then(job);
+      ws.checkTail = result.catch(() => {
+      });
+      return result;
+    },
+    setCheckOutput(taskID, output2) {
+      boundedSet(ws.checkOutputs, taskID, output2, MAX_CHECK_OUTPUTS);
+    },
+    clearCheckOutput(taskID) {
+      ws.checkOutputs.delete(taskID);
+    }
+  };
+}
+function boundedSet(map, key, value, maxSize) {
+  if (!map.has(key) && map.size >= maxSize) {
+    map.delete(map.keys().next().value);
+  }
+  map.set(key, value);
 }
 var data = (response) => response && Object.hasOwn(response, "data") ? response.data : response;
 var sessionOf = (task) => task.sessionID ?? task.id;
 var busy = (session) => (session.time.busy ?? 0) > (session.time.idle ?? 0);
-var sameDirectory = (a, b) => relative3(a, b) === "";
+var sameDirectory = (a, b) => {
+  if (relative3(a, b) === "") return true;
+  try {
+    return relative3(realpathSync2.native(resolve3(a)), realpathSync2.native(resolve3(b))) === "";
+  } catch {
+    return false;
+  }
+};
 var allTasks = (ledger) => Object.values(ledger).flatMap((root) => root.tasks);
 var taskById = (ledger, id) => allTasks(ledger).find((task) => task.id === id);
 var workerFor = (ledger, sessionID) => {
   const matches = allTasks(ledger).filter((task) => sessionOf(task) === sessionID);
   return matches.find(active) ?? matches.findLast((task) => !task.superseded) ?? matches.at(-1);
 };
-var reserved = (task) => active(task) || checking.has(task.id);
+var reserved = (task) => active(task) || registry.checking.has(task.id);
 var scope = (task) => [...task.paths, ...task.readPaths ?? []];
 var conflicts = (other, task) => other.paths.some((path) => scope(task).includes(path)) || task.paths.some((path) => scope(other).includes(path));
 var claimed = (ledger, file) => allTasks(ledger).find((task) => reserved(task) && scope(task).includes(file));
 var routeName = (model) => `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`;
 var sameModel = (a, b) => a.providerID === b.providerID && a.id === b.id;
 var missing = (error) => error?.status === 404 || error?.response?.status === 404 || error?.type === "session.not-found" || error?._tag === "SessionNotFoundError";
+function invalidatePeerReview(task) {
+  delete task.peer;
+  delete task.reviewID;
+}
+function resetTaskForFix(task, { previousIdle, route, review, fromAuto, effort }) {
+  task.previousIdle = previousIdle;
+  task.route = route;
+  if (effort !== void 0) task.effort = effort;
+  task.fixes++;
+  if (review !== void 0) {
+    task.review = review;
+    task.needsReview = review === "independent";
+  } else if (!fromAuto && task.peer?.state === "pass") {
+    task.review = "lead";
+    task.needsReview = false;
+  }
+  delete task.revision;
+  delete task.outputRevision;
+  delete task.verification;
+  delete task.blocker;
+  invalidatePeerReview(task);
+  delete task.delivered;
+}
+function markTaskInterrupted(ledger, task) {
+  task.status = "interrupted";
+  if (task.reviewOf) {
+    const owner = taskById(ledger, task.reviewOf);
+    if (owner && (!owner.reviewID || owner.reviewID === task.id)) {
+      owner.peer = { state: "incomplete" };
+    }
+  }
+}
+function recoverTaskForVerify(task) {
+  task.status = "review";
+  delete task.revision;
+  delete task.outputRevision;
+  delete task.blocker;
+  invalidatePeerReview(task);
+  task.verification = { state: "stale" };
+}
 function budget(task, tasks, config) {
   const used = tasks.reduce((sum, item) => sum + (item.key === task.key ? item.attempts : 0), 0);
   const attemptsLeft = Math.max(0, config.maxAttempts - used);
@@ -876,7 +933,7 @@ function summary(task, tasks, config) {
   return {
     id,
     key,
-    status: checking.has(id) ? "checking" : status,
+    status: registry.checking.has(id) ? "checking" : status,
     attempts,
     fixes,
     fileCount: files.length,
@@ -942,7 +999,7 @@ async function readProjectContext(directory) {
   let handle;
   try {
     const path = fileKey(directory, projectContextRelPath);
-    handle = await open3(path, "r");
+    handle = await open2(path, "r");
     const { size } = await handle.stat();
     if (!size || size > 512 * 1024) return "";
     const buffer = Buffer.alloc(size);
@@ -973,22 +1030,19 @@ function hasBehavioralCheck(receipt) {
   const names = executed.length ? executed : receipt.checks ?? [];
   return names.some((name) => name !== "python-syntax");
 }
-function coordinator(ctx) {
-  const project = Object.entries(ctx.options?.projects ?? {}).find(([path]) => sameDirectory(path, ctx.location.directory))?.[1];
-  const catalog = commands({ ...ctx.options, ...project, checks: { ...ctx.options?.checks, ...project?.checks } });
-  const vector = (task, name, opts) => checkVector(name, catalog, task.files, task.directory, { ...opts, checks: task.checks });
-  const prefsKey = `settings-v1:${ctx.location.directory}`;
-  const state = async () => await ctx.storage.get(ledgerKey) ?? {};
-  const prefs = async () => {
-    const saved = await ctx.storage.get(prefsKey);
-    if (!saved) return { ...settings(ctx.options), revision: 0 };
-    const { mode: _legacyMode, adaptiveEffort: _legacyEffort, ...rest } = saved;
-    return { defaultReview: "lead", reviewer: "", ...rest };
-  };
+
+// yield.js
+var MAX_SEQ_SESSIONS = 256;
+function createYieldManager(ctx) {
   const userWaiters = /* @__PURE__ */ new Map();
+  const userSeq = /* @__PURE__ */ new Map();
   const bgControllers = /* @__PURE__ */ new Set();
+  function currentUserSeq(sessionID) {
+    return userSeq.get(sessionID) ?? 0;
+  }
   function userQueued(event) {
     if (!event?.sessionID || event.item?.type !== "user") return;
+    boundedSet(userSeq, event.sessionID, currentUserSeq(event.sessionID) + 1, MAX_SEQ_SESSIONS);
     const waiters = userWaiters.get(event.sessionID);
     if (!waiters?.size) return;
     userWaiters.delete(event.sessionID);
@@ -998,6 +1052,7 @@ function coordinator(ctx) {
     for (const ctrl of bgControllers) ctrl.abort();
     bgControllers.clear();
     userWaiters.clear();
+    userSeq.clear();
   }
   async function notifyBackground(rootID, description, payload) {
     if (!ctx.session.synthetic) return;
@@ -1012,25 +1067,27 @@ ${JSON.stringify(payload)}`,
     } catch {
     }
   }
-  async function awaitOrYield(rootID, toolSignal, bgController, workPromise, onYield, onBackgroundDone) {
-    let yielded = false;
+  async function awaitOrYield(rootID, toolSignal, bgController, workPromise, onYield, onBackgroundDone, startSeq) {
+    let yielded = startSeq !== void 0 && currentUserSeq(rootID) > startSeq;
     let wakeUser;
-    const userPromise = new Promise((resolve3) => {
+    const userPromise = yielded ? Promise.resolve({ __yieldedForUser: true }) : new Promise((resolve4) => {
       wakeUser = () => {
         yielded = true;
-        resolve3({ __yieldedForUser: true });
+        resolve4({ __yieldedForUser: true });
       };
     });
-    let set = userWaiters.get(rootID);
-    if (!set) {
-      set = /* @__PURE__ */ new Set();
-      userWaiters.set(rootID, set);
+    if (!yielded) {
+      let set = userWaiters.get(rootID);
+      if (!set) {
+        set = /* @__PURE__ */ new Set();
+        userWaiters.set(rootID, set);
+      }
+      set.add(wakeUser);
     }
-    set.add(wakeUser);
     const onToolAbort = () => {
       if (!yielded) bgController.abort();
     };
-    toolSignal?.addEventListener?.("abort", onToolAbort, { once: true });
+    if (!yielded) toolSignal?.addEventListener?.("abort", onToolAbort, { once: true });
     bgControllers.add(bgController);
     const tracked = workPromise.then((value) => {
       bgControllers.delete(bgController);
@@ -1049,7 +1106,7 @@ ${JSON.stringify(payload)}`,
       throw error;
     });
     try {
-      const outcome = await Promise.race([tracked, userPromise]);
+      const outcome = yielded ? { __yieldedForUser: true } : await Promise.race([tracked, userPromise]);
       if (outcome.__yieldedForUser) {
         toolSignal?.removeEventListener?.("abort", onToolAbort);
         return await onYield();
@@ -1057,123 +1114,294 @@ ${JSON.stringify(payload)}`,
       return outcome.value;
     } finally {
       toolSignal?.removeEventListener?.("abort", onToolAbort);
-      const current = userWaiters.get(rootID);
-      if (current) {
-        current.delete(wakeUser);
-        if (!current.size) userWaiters.delete(rootID);
+      if (wakeUser) {
+        const current = userWaiters.get(rootID);
+        if (current) {
+          current.delete(wakeUser);
+          if (!current.size) userWaiters.delete(rootID);
+        }
       }
     }
   }
-  const session = async (id) => data(await ctx.session.get({ sessionID: id }));
-  const models = async () => data(await ctx.model.list({ types: ["chat"] }));
-  async function contextUsage(sessionID) {
-    if (!ctx.session.context) return void 0;
+  return { currentUserSeq, userQueued, notifyBackground, awaitOrYield, dispose };
+}
+
+// runner.js
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+
+// changes.js
+import { createHash as createHash2 } from "node:crypto";
+import { createReadStream as createReadStream2 } from "node:fs";
+import { open as open3 } from "node:fs/promises";
+var snapshots = /* @__PURE__ */ new Map();
+var maxBytes = 512 * 1024;
+async function hashOpaque(path) {
+  const hash = createHash2("sha256");
+  for await (const chunk of createReadStream2(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+async function snapshot(task) {
+  let remaining = maxBytes;
+  const contents = [];
+  for (const [index, file] of task.files.entries()) {
+    let handle;
+    let path;
     try {
-      return lastInputUsage(data(await ctx.session.context({ sessionID })));
-    } catch {
-      return void 0;
-    }
-  }
-  const compactingLeads = /* @__PURE__ */ new Set();
-  const lastCompact = /* @__PURE__ */ new Map();
-  async function maybeCompactLead(sessionID) {
-    if (!ctx.session.compact || compactingLeads.has(sessionID)) return false;
-    compactingLeads.add(sessionID);
-    try {
-      const root = (await state())[sessionID];
-      if (!root?.enabled || root.tasks.some(reserved)) return false;
-      const usage2 = await contextUsage(sessionID);
-      if (!usage2 || usage2.tokens < leadCompactTokens) return false;
-      if (usage2.step != null && lastCompact.get(sessionID) === usage2.step) return false;
-      const current = (await state())[sessionID];
-      if (!current?.enabled || current.tasks.some(reserved)) return false;
-      await ctx.session.compact({ sessionID });
-      if (usage2.step != null) {
-        if (lastCompact.size >= 128) lastCompact.delete(lastCompact.keys().next().value);
-        lastCompact.set(sessionID, usage2.step);
+      ;
+      [path] = fileScope(task.directory, [file]);
+      if (path !== task.paths[index]) {
+        contents.push({ kind: "unknown" });
+        continue;
       }
-      return true;
-    } catch {
-      return false;
+      handle = await open3(path, "r");
+      const { size } = await handle.stat();
+      if (size > remaining) {
+        await handle.close();
+        handle = void 0;
+        contents.push({ kind: "opaque", hash: await hashOpaque(path) });
+        continue;
+      }
+      remaining -= size;
+      const buffer = Buffer.alloc(size + 1);
+      const { bytesRead } = await handle.read(buffer);
+      if (bytesRead !== size) {
+        contents.push({ kind: "unknown" });
+        continue;
+      }
+      const slice = buffer.subarray(0, size);
+      if (slice.includes(0)) {
+        contents.push({ kind: "opaque", hash: createHash2("sha256").update(slice).digest("hex") });
+        continue;
+      }
+      try {
+        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(slice);
+        contents.push({ kind: "text", text });
+      } catch {
+        contents.push({ kind: "opaque", hash: createHash2("sha256").update(slice).digest("hex") });
+      }
+    } catch (error) {
+      contents.push(error.code === "ENOENT" ? { kind: "absent" } : { kind: "unknown" });
     } finally {
-      compactingLeads.delete(sessionID);
+      await handle?.close();
     }
   }
-  async function rootSession(id) {
-    if (typeof id !== "string" || !/^ses[a-zA-Z0-9_-]{1,125}$/.test(id)) throw new PairError("Invalid OpenCode session ID.");
-    const root = await session(id);
-    if (root.parentID || root.metadata?.pairModeWorker || !sameDirectory(root.location.directory, ctx.location.directory)) {
-      throw new PairError("Pair Mode is available only in the root session's current location.");
+  return contents;
+}
+async function capture(task, spec) {
+  const before = await snapshot(task);
+  if (!snapshots.has(task.id) && snapshots.size >= 32) snapshots.delete(snapshots.keys().next().value);
+  snapshots.set(task.id, { before, reviewed: null, spec });
+}
+async function captureReview(task) {
+  const reviewed = await snapshot(task);
+  const existing = snapshots.get(task.id);
+  if (existing) {
+    existing.reviewed = reviewed;
+  } else {
+    if (snapshots.size >= 32) snapshots.delete(snapshots.keys().next().value);
+    snapshots.set(task.id, { before: null, reviewed, spec: task.spec });
+  }
+}
+var forget = (id) => snapshots.delete(id);
+var originalBrief = (id) => snapshots.get(id)?.spec;
+async function requiresReview(task) {
+  if (task.needsReview || task.review === "independent") return true;
+  if (task.review !== "auto") return false;
+  const delta = await changes(task, 0);
+  const code = delta.files?.filter(({ file }) => !/\.(md|txt|rst)$/i.test(file));
+  if (!code || code.some(({ unavailable }) => unavailable)) return true;
+  const churn = code.reduce((sum, { added, removed }) => sum + added + removed, 0);
+  const hasBehavioralCheck2 = (task.checks ?? []).some((name) => name !== "python-syntax");
+  return code.length >= 4 || churn >= 150 || !hasBehavioralCheck2 && churn >= 80;
+}
+function unique(items) {
+  const positions = /* @__PURE__ */ new Map();
+  items.forEach((line, i) => positions.set(line, positions.has(line) ? -1 : i));
+  return positions;
+}
+function anchors(a, b) {
+  const left = unique(a), right = unique(b);
+  const pairs = [];
+  for (let i = 0; i < a.length; i++) {
+    if (left.get(a[i]) !== i) continue;
+    const j = right.get(a[i]);
+    if (j >= 0) pairs.push([i, j]);
+  }
+  if (!pairs.length) return [];
+  const tails = [];
+  const prev = new Int32Array(pairs.length).fill(-1);
+  for (let k = 0; k < pairs.length; k++) {
+    const j = pairs[k][1];
+    let lo = 0, hi = tails.length;
+    while (lo < hi) {
+      const mid = lo + hi >> 1;
+      if (pairs[tails[mid]][1] < j) lo = mid + 1;
+      else hi = mid;
     }
-    return root;
+    if (lo > 0) prev[k] = tails[lo - 1];
+    tails[lo] = k;
   }
-  function routes(config, inventory) {
-    modelRef(config.worker, inventory, "Worker");
-    if (config.reviewer) modelRef(config.reviewer, inventory, "Reviewer");
+  const seq = [];
+  for (let k = tails.at(-1); k !== -1; k = prev[k]) seq.push(pairs[k]);
+  return seq.reverse();
+}
+function hunks(a, b) {
+  const gaps = [];
+  let start = 0, next = 0;
+  function gap(end, stop) {
+    while (start < end && next < stop && a[start] === b[next]) {
+      start++;
+      next++;
+    }
+    while (start < end && next < stop && a[end - 1] === b[stop - 1]) {
+      end--;
+      stop--;
+    }
+    if (start !== end || next !== stop) gaps.push({ start, next, end, stop });
+  }
+  for (const [i, j] of anchors(a, b)) {
+    gap(i, j);
+    start = i + 1;
+    next = j + 1;
+  }
+  gap(a.length, b.length);
+  return gaps;
+}
+var lines = (text) => text?.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+var range = (start, length) => `${length ? start + 1 : start},${length}`;
+var show = (prefix, items) => items.map((line) => prefix + line + (line.endsWith("\n") ? "" : "\n\\ No newline at end of file\n")).join("");
+async function diffAgainst(task, baseline, limit = 3e3) {
+  if (!baseline) return { unavailable: true };
+  const current = await snapshot(task);
+  const files = [];
+  let diff = "", truncated = false;
+  for (const [i, file] of task.files.entries()) {
+    const oldEntry = baseline[i], nowEntry = current[i];
+    if (!oldEntry || !nowEntry || oldEntry.kind === "unknown" || nowEntry.kind === "unknown") {
+      files.push({ file, unavailable: true });
+      continue;
+    }
+    if (oldEntry.kind === "absent" && nowEntry.kind === "absent") continue;
+    if (oldEntry.kind === "opaque" && nowEntry.kind === "opaque") {
+      if (oldEntry.hash === nowEntry.hash) continue;
+      files.push({ file, unavailable: true });
+      continue;
+    }
+    if (oldEntry.kind === "opaque" || nowEntry.kind === "opaque") {
+      files.push({
+        file,
+        unavailable: true,
+        ...oldEntry.kind === "absent" ? { created: true } : {},
+        ...nowEntry.kind === "absent" ? { deleted: true } : {}
+      });
+      continue;
+    }
+    const old = oldEntry.kind === "absent" ? null : oldEntry.text;
+    const now = nowEntry.kind === "absent" ? null : nowEntry.text;
+    if (old === now) continue;
+    const a = lines(old), b = lines(now);
+    const edits = hunks(a, b);
+    const stat = {
+      file,
+      added: 0,
+      removed: 0,
+      ...old === null ? { created: true } : {},
+      ...now === null ? { deleted: true } : {},
+      ranges: []
+    };
+    files.push(stat);
+    const append = (text) => {
+      if (limit <= 0) return;
+      const space = limit - diff.length;
+      if (text.length > space) truncated = true;
+      diff += text.slice(0, space);
+    };
+    if (limit > 0) {
+      append(`--- ${old === null ? "/dev/null" : "a/" + file}
++++ ${now === null ? "/dev/null" : "b/" + file}
+`);
+    }
+    for (const [j, { start, next, end, stop }] of edits.entries()) {
+      stat.added += stop - next;
+      stat.removed += end - start;
+      if (stat.ranges.length < 12) {
+        const lineStart = next + 1;
+        const lineEnd = Math.max(lineStart, stop);
+        stat.ranges.push(lineStart === lineEnd ? `L${lineStart}` : `L${lineStart}-${lineEnd}`);
+      }
+      if (limit <= 0) continue;
+      const pre = Math.min(2, j ? Math.floor((start - edits[j - 1].end) / 2) : start);
+      const post = Math.min(2, j + 1 < edits.length ? Math.ceil((edits[j + 1].start - end) / 2) : a.length - end);
+      if (diff.length === limit) {
+        truncated = true;
+        continue;
+      }
+      append(`@@ -${range(start - pre, end - start + pre + post)} +${range(next - pre, stop - next + pre + post)} @@
+`);
+      append(show(" ", a.slice(start - pre, start)) + show("-", a.slice(start, end)) + show("+", b.slice(next, stop)) + show(" ", a.slice(end, end + post)));
+    }
+  }
+  return { files, diff, truncated };
+}
+async function changes(task, limit = 3e3) {
+  const base = snapshots.get(task.id);
+  if (!base?.before) return { unavailable: true };
+  const result = await diffAgainst(task, base.before, limit);
+  if (result.unavailable) return result;
+  return {
+    files: result.files.map(({ file, added, removed, created, deleted, unavailable }) => unavailable ? { file, unavailable, ...created ? { created } : {}, ...deleted ? { deleted } : {} } : { file, added, removed, ...created ? { created } : {}, ...deleted ? { deleted } : {} }),
+    diff: result.diff,
+    truncated: result.truncated
+  };
+}
+async function reviewDelta(task, incremental = false, inlineLimit = 4e3) {
+  const base = snapshots.get(task.id);
+  const baseline = incremental && base?.reviewed ? base.reviewed : base?.before;
+  const delta = await diffAgainst(task, baseline, inlineLimit);
+  if (delta.unavailable) return { mode: "unavailable", incremental: false, files: task.files };
+  const largeNewFile = delta.files.some((item) => item.created && item.added > 120);
+  if (!delta.truncated && !largeNewFile && delta.diff.length <= inlineLimit) {
     return {
-      lead: modelRef(config.lead, inventory, "Lead"),
-      leadNote: config.leadNote,
-      workerNote: config.workerNote,
-      defaultReview: config.defaultReview ?? "lead"
+      mode: "inline",
+      incremental: !!(incremental && base?.reviewed),
+      files: delta.files,
+      diff: delta.diff
     };
   }
-  async function preferences() {
-    const [config, inventory] = await Promise.all([prefs(), models()]);
-    return {
-      ...config,
-      directory: ctx.location.directory,
-      models: inventory.filter((model) => model.enabled && model.capabilities.tools).map((model) => ({
-        route: `${model.providerID}/${model.id}`,
-        name: model.name,
-        variants: model.variants.map((variant) => variant.id)
-      }))
-    };
-  }
-  async function save(input) {
-    const config = settings(input);
-    routes(config, await models());
-    return serial(async () => {
-      const current = await prefs();
-      if (current.revision !== input.revision) throw new PairError("Settings changed elsewhere. Reload before saving.");
-      const next = { ...config, revision: current.revision + 1 };
-      await ctx.storage.set(prefsKey, next);
-      return next;
+  return {
+    mode: "stat",
+    incremental: !!(incremental && base?.reviewed),
+    files: delta.files
+  };
+}
+
+// runner.js
+function createRunner({
+  ctx,
+  rt,
+  state,
+  prefs,
+  session,
+  models,
+  contextUsage,
+  rootSession,
+  assertLead,
+  catalog,
+  project
+}) {
+  async function allowRead(tool, paths) {
+    await ctx.permission.assert({
+      sessionID: tool.sessionID,
+      agent: tool.agent,
+      action: "read",
+      resources: paths,
+      source: { type: "tool", messageID: tool.messageID, id: tool.id },
+      save: []
     });
   }
-  function snapshot2(root, config, native, joining) {
-    const pinned = root?.enabled ? root.pinned : void 0;
-    const tasks = root?.tasks ?? [];
-    const current = tasks.filter(reserved);
-    const jobs = tasks.filter((task) => !task.reviewOf);
-    const reviewTasks = tasks.filter((task) => task.reviewOf);
-    const completed = tasks.filter((task) => !reserved(task) && (!task.reviewOf || joining?.has(task.id)));
-    const history = joining?.size ? completed.filter((task) => joining.has(task.id)) : completed.slice(-10).reverse();
-    return {
-      enabled: !!root?.enabled,
-      busy: busy(native),
-      lead: pinned ? routeName(pinned.lead) : config.lead,
-      worker: config.worker,
-      reviewer: config.reviewer || config.worker,
-      defaultReview: (pinned ?? config).defaultReview ?? "lead",
-      settingsChanged: !!pinned && (routeName(pinned.lead) !== config.lead || (pinned.defaultReview ?? "lead") !== (config.defaultReview ?? "lead") || pinned.leadNote !== config.leadNote || pinned.workerNote !== config.workerNote),
-      tasks: [...current, ...history].map((task) => summary(task, tasks, config)),
-      total: jobs.length,
-      pending: current.length,
-      slots: Math.max(0, config.maxParallel - tasks.filter(active).length),
-      ready: jobs.filter((task) => task.status === "review").length,
-      stats: {
-        accepted: jobs.filter((task) => task.status === "accepted").length,
-        firstPass: jobs.filter((task) => task.status === "accepted" && task.attempts === 1).length,
-        fixes: jobs.reduce((n, task) => n + task.fixes, 0),
-        reviews: reviewTasks.reduce((n, task) => n + (task.attempts ?? 1), 0),
-        changesRequested: reviewTasks.reduce((n, task) => n + (task.changesCount ?? (task.verdict?.state === "changes" ? 1 : 0)), 0)
-      },
-      usage: { root: usage(native), workers: workerUsage(tasks) },
-      checks: [...catalog.keys()]
-    };
-  }
   async function reconcile(tasks) {
-    const updates = await Promise.all(tasks.filter((task) => active(task) && !launches.has(task.id)).map(async (task) => {
+    const updates = await Promise.all(tasks.filter((task) => active(task) && !rt.launches.has(task.id)).map(async (task) => {
       let native;
       try {
         native = await session(sessionOf(task));
@@ -1186,11 +1414,11 @@ ${JSON.stringify(payload)}`,
       }
       const ended = native && native.time.idle !== void 0 && native.time.idle > (task.previousIdle ?? 0);
       if (native && !ended && task.status === "queued") return;
-      const status2 = ended && native.outcome === "succeeded" ? "review" : ended && native.outcome === "failed" ? "failed" : "interrupted";
-      const patch = { status: status2, ...native ? usage(native) : {} };
-      if (status2 === "review" && task.reviewOf) {
+      const status = ended && native.outcome === "succeeded" ? "review" : ended && native.outcome === "failed" ? "failed" : "interrupted";
+      const patch = { status, ...native ? usage(native) : {} };
+      if (status === "review" && task.reviewOf) {
         patch.status = "reviewed";
-      } else if (status2 === "review") {
+      } else if (status === "review") {
         try {
           const rev = await revisions(task);
           patch.revision = rev.combined;
@@ -1203,11 +1431,11 @@ ${JSON.stringify(payload)}`,
       return { task, patch };
     }));
     if (!updates.some(Boolean)) return;
-    await serial(async () => {
+    await rt.serial(async () => {
       const ledger = await state();
       for (const { task, patch } of updates.filter(Boolean)) {
         const latest = taskById(ledger, task.id);
-        if (latest?.attempts !== task.attempts || latest.status !== task.status || launches.has(task.id)) continue;
+        if (latest?.attempts !== task.attempts || latest.status !== task.status || rt.launches.has(task.id)) continue;
         Object.assign(latest, patch);
         if (latest.reviewOf && !active(latest)) {
           const owner = taskById(ledger, latest.reviewOf);
@@ -1219,80 +1447,111 @@ ${JSON.stringify(payload)}`,
       await ctx.storage.set(ledgerKey, ledger);
     });
   }
-  async function cancelled({ sessionID, inboxID }) {
-    if (!sessionID.startsWith("ses_pair")) return;
-    await serial(async () => {
+  async function cancelled(event) {
+    const sessionID = event?.sessionID;
+    const inboxID = event?.inboxID;
+    if (typeof sessionID !== "string" || !sessionID.startsWith("ses_pair")) return;
+    await rt.serial(async () => {
       const ledger = await state();
       const task = workerFor(ledger, sessionID);
       if (!task || !active(task) || task.messageID !== inboxID) return;
-      task.status = "interrupted";
-      if (task.reviewOf) {
-        const owner = taskById(ledger, task.reviewOf);
-        if (owner?.reviewID === task.id) owner.peer = { state: "incomplete" };
-      }
+      markTaskInterrupted(ledger, task);
       await ctx.storage.set(ledgerKey, ledger);
     });
   }
-  async function status(id, joining) {
-    const [native, config] = await Promise.all([rootSession(id), prefs()]);
-    let root = (await state())[id];
-    if (root?.tasks.some(active)) {
-      if (joining) for (const task of root.tasks.filter(reserved)) joining.add(task.id);
-      await reconcile(root.tasks);
-      root = (await state())[id];
-    }
-    return snapshot2(root, config, native, joining);
-  }
-  async function setEnabled(id, enabled) {
-    if (toggling.has(id)) throw new PairError("Pair Mode is already switching.");
-    toggling.add(id);
+  async function dispatch(task, tool, text, baseline, { compactIfLarge = false } = {}) {
+    const parentID = tool.sessionID;
+    const sid = sessionOf(task);
     try {
-      await reconcile((await state())[id]?.tasks ?? []);
-      const [native, config, ledger] = await Promise.all([rootSession(id), prefs(), state()]);
-      const root = ledger[id] ?? { enabled: false, tasks: [] };
-      if (root.enabled === enabled) return snapshot2(root, config, native);
-      if (busy(native)) throw new PairError("Wait until the root session is idle before changing Pair Mode.");
-      if (enabled && root.tasks.some(reserved)) throw new PairError("Wait for previous Pair workers before re-enabling.");
-      const commit = (patch) => serial(async () => {
-        const latest = await state();
-        latest[id] = { ...latest[id] ?? root, ...patch };
-        await ctx.storage.set(ledgerKey, latest);
-        return snapshot2(latest[id], config, native);
-      });
-      if (enabled) {
-        const pinned = routes(config, await models());
-        const previous = native.model ?? data(await ctx.model.default());
-        if (!previous) throw new PairError("Select a working session model before enabling Pair Mode.");
-        const { providerID, id: modelID, variant } = previous;
-        const previousModel = { providerID, id: modelID, ...variant && variant !== "default" ? { variant } : {} };
-        await ctx.session.switchModel({ sessionID: id, model: pinned.lead });
-        try {
-          return await commit({ enabled: true, pinned, previousModel });
-        } catch (error) {
-          await ctx.session.switchModel({ sessionID: id, model: previousModel });
-          throw error;
+      tool.signal.throwIfAborted();
+      if (baseline) await capture(task, baseline);
+      if (!task.created) {
+        const child = data(await ctx.session.create({
+          id: sid,
+          parentID,
+          agent: task.reviewOf ? reviewerAgent : workerAgent,
+          model: task.route,
+          title: `Pair: ${task.key}`,
+          metadata: { pairModeWorker: true, ...task.reviewOf && { pairReviewOf: task.reviewOf } }
+        }));
+        if (child.id !== sid || child.parentID !== parentID || !sameDirectory(child.location.directory, task.directory)) {
+          throw new PairError("OpenCode did not create the expected worker session.");
         }
       } else {
-        if (sameRoute(native.model, root.pinned.lead) && !sameRoute(native.model, root.previousModel)) {
-          const inventory = await models();
-          const previous = inventory.find((model) => model.providerID === root.previousModel.providerID && model.id === root.previousModel.id && model.enabled);
-          if (previous && (!root.previousModel.variant || previous.variants.some((variant) => variant.id === root.previousModel.variant))) {
-            await ctx.session.switchModel({ sessionID: id, model: root.previousModel });
+        await ctx.session.switchModel({ sessionID: sid, model: task.route });
+        if (compactIfLarge && !task.reviewOf && ctx.session.compact) {
+          const currentUsage = await contextUsage(sid);
+          if (currentUsage?.tokens >= workerCompactTokens) {
+            let compacted = false;
+            try {
+              await ctx.session.compact({ sessionID: sid });
+              if (ctx.session.wait) await ctx.session.wait({ sessionID: sid }, { signal: tool.signal });
+              compacted = true;
+              if (task.spec) text = [
+                `Original assignment for ${task.key}:`,
+                `Exact writable files: ${JSON.stringify(task.files)}`,
+                `Reference files: ${JSON.stringify(task.inputs ?? [])}`,
+                task.spec,
+                "",
+                text
+              ].join("\n");
+            } catch (error) {
+              if (tool.signal.aborted) throw error;
+            }
+            try {
+              const refreshed = await session(sid);
+              if (refreshed?.time?.idle !== void 0 && (compacted || refreshed.time.idle > (task.previousIdle ?? 0))) {
+                task.previousIdle = refreshed.time.idle;
+                await rt.serial(async () => {
+                  const ledger = await state();
+                  const item = taskById(ledger, task.id);
+                  if (item) {
+                    item.previousIdle = refreshed.time.idle;
+                    await ctx.storage.set(ledgerKey, ledger);
+                  }
+                });
+              }
+            } catch (error) {
+              if (tool.signal.aborted) throw error;
+            }
           }
         }
-        return await commit({ enabled: false });
       }
+      await rt.serial(async () => {
+        const ledger = await state();
+        const item = taskById(ledger, task.id);
+        item.created = true;
+        item.status = "queued";
+        await ctx.storage.set(ledgerKey, ledger);
+      });
+      tool.signal.throwIfAborted();
+      await ctx.session.prompt({
+        sessionID: sid,
+        id: task.messageID,
+        text,
+        delivery: "queue"
+      });
+    } catch (error) {
+      await rt.serial(async () => {
+        const ledger = await state();
+        const item = taskById(ledger, task.id);
+        if (item?.attempts === task.attempts && active(item)) {
+          markTaskInterrupted(ledger, item);
+          await ctx.storage.set(ledgerKey, ledger);
+        }
+      });
+      throw error;
     } finally {
-      toggling.delete(id);
+      rt.launches.delete(task.id);
     }
-  }
-  function assertLead(root, native, agent) {
-    if (toggling.has(native.id)) throw new PairError("Pair Mode is switching.");
-    if (!root?.enabled) throw new PairError("Enable Pair Mode with /pair on first.");
-    if (agent === "plan" || native.agent === "plan") throw new PairError("Leave OpenCode's Plan agent before implementing.");
-    if (!sameRoute(native.model, root.pinned.lead)) {
-      throw new PairError("The session model differs from the pinned Lead route. Restore it or turn Pair Mode off.");
-    }
+    const [root, config] = await Promise.all([state(), prefs()]);
+    return {
+      id: task.id,
+      replay: false,
+      worker: routeName(task.route),
+      ...task.continuedFrom ? { continuedFrom: task.continuedFrom } : {},
+      slots: Math.max(0, config.maxParallel - root[parentID].tasks.filter(active).length)
+    };
   }
   async function launch(input, tool, fix) {
     const parentID = tool.sessionID;
@@ -1323,17 +1582,22 @@ ${JSON.stringify(payload)}`,
     const source = { type: "tool", messageID: tool.messageID, id: tool.id };
     await ctx.permission.assert({ sessionID: parentID, agent: tool.agent, source, action: "subagent", resources: [workerAgent], save: [workerAgent] });
     if (!fix) await allowRead(tool, plan.fields.paths);
-    const warmCandidate = !fix && input.continue_from ? selected.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && item.created && !item.superseded) : null;
+    const afterReconcile = (await state())[parentID];
+    const warmCandidate = !fix && input.continue_from ? afterReconcile?.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && item.created && !item.superseded) : null;
     const [inventory, native, child, warmSession, warmUsage, projectContext] = await Promise.all([
       models(),
       rootSession(parentID),
-      original ? session(sessionOf(original)) : null,
+      original ? session(sessionOf(original)).catch((error) => {
+        if (missing(error)) throw new PairError("The original worker session is no longer available. Start a new task.");
+        throw error;
+      }) : null,
       warmCandidate ? session(sessionOf(warmCandidate)).catch(() => null) : null,
       warmCandidate ? contextUsage(sessionOf(warmCandidate)) : void 0,
       !fix ? readProjectContext(root.location.directory) : ""
     ]);
     modelRef(routeName(selected.pinned.lead), inventory, "Lead");
-    const task = await serial(async () => {
+    let warmPriorScope = null;
+    const task = await rt.serial(async () => {
       tool.signal.throwIfAborted();
       const [ledger, config] = await Promise.all([state(), prefs()]);
       const record = ledger[parentID];
@@ -1341,9 +1605,10 @@ ${JSON.stringify(payload)}`,
       const tasks = record.tasks;
       const repeated = replay(tasks);
       if (repeated) return repeated;
-      const workerRoute = resolveWorkerRoute(config, inventory, { effort: input.effort, quick: !!input._quick, fix });
       const existing = fix ? tasks.find((item) => item.id === input.task_id) : void 0;
       if (fix && !existing) throw new PairError("Select a worker from this session.");
+      const effectiveEffort = input.effort ?? (existing ? existing.effort : void 0);
+      const workerRoute = resolveWorkerRoute(config, inventory, { effort: effectiveEffort, quick: !!input._quick, fix });
       if (existing && (!sameModel(existing.route, workerRoute) || existing.note !== record.pinned.workerNote)) {
         throw new PairError("Worker route or instructions changed. Start a new task instead of continuing the old worker.");
       }
@@ -1366,12 +1631,14 @@ ${JSON.stringify(payload)}`,
       const warmSid = warmPrior ? sessionOf(warmPrior) : null;
       const canContinue = !!(warmPrior && warmSession && !busy(warmSession) && warmSession.parentID === parentID && sameDirectory(warmPrior.directory, native.location.directory) && sameModel(warmPrior.route, workerRoute) && warmPrior.note === record.pinned.workerNote && warmUsage?.tokens < warmReuseMaxTokens && !tasks.some((item) => reserved(item) && sessionOf(item) === warmSid));
       const id = `ses_pair${randomUUID().replaceAll("-", "")}`;
+      const effectiveContext = canContinue ? warmPrior.projectContext : projectContext;
       const task2 = existing ?? {
         id,
         ...canContinue ? { sessionID: warmSid, continuedFrom: warmPrior.id, previousIdle: warmSession.time.idle ?? 0 } : {},
         ...plan.fields,
         spec: plan.spec,
-        ...canContinue && warmPrior.projectContext ? { projectContext: warmPrior.projectContext } : projectContext ? { projectContext } : {},
+        ...effectiveContext ? { projectContext: effectiveContext } : {},
+        ...input.effort ? { effort: input.effort } : {},
         directory: native.location.directory,
         attempts: 0,
         fixes: 0,
@@ -1381,43 +1648,37 @@ ${JSON.stringify(payload)}`,
         startedAt: Date.now(),
         needsReview: plan.fields.review === "independent"
       };
-      if (canContinue) warmPrior.superseded = true;
+      if (canContinue) {
+        warmPrior.superseded = true;
+        warmPriorScope = /* @__PURE__ */ new Set([...warmPrior.files ?? [], ...warmPrior.inputs ?? []]);
+      }
       if (existing) {
         if (child.parentID !== parentID || busy(child) || !sameDirectory(child.location.directory, task2.directory)) {
           throw new PairError("The original worker is active or no longer belongs to this task.");
         }
-        task2.previousIdle = child.time.idle ?? 0;
-        task2.route = workerRoute;
-        task2.fixes++;
-        if (input.review !== void 0) {
-          task2.review = input.review;
-          task2.needsReview = input.review === "independent";
-        } else if (!input.fromAuto && task2.peer?.state === "pass") {
-          task2.review = "lead";
-          task2.needsReview = false;
-        }
-        delete task2.revision;
-        delete task2.outputRevision;
-        delete task2.verification;
-        delete task2.blocker;
-        delete task2.reviewID;
-        delete task2.peer;
-        delete task2.delivered;
+        resetTaskForFix(task2, {
+          previousIdle: child.time.idle ?? 0,
+          route: workerRoute,
+          review: input.review,
+          fromAuto: input.fromAuto,
+          effort: input.effort
+        });
       } else tasks.push(task2);
       task2.messageID = `msg_pair${randomUUID().replaceAll("-", "")}`;
       task2.status = "starting";
       task2.attempts++;
-      launches.set(task2.id, true);
+      rt.launches.set(task2.id, true);
       try {
         await ctx.storage.set(ledgerKey, ledger);
       } catch (error) {
-        launches.delete(task2.id);
+        rt.launches.delete(task2.id);
         throw error;
       }
       return task2;
     });
     if (task.replay) return task;
-    const outline2 = !fix && !task.continuedFrom ? await symbolMap(task.directory, [...task.inputs ?? [], ...task.files]) : "";
+    const outlineCandidates = fix ? [] : task.continuedFrom ? [...task.inputs ?? [], ...task.files].filter((file) => !warmPriorScope?.has(file)) : [...task.inputs ?? [], ...task.files];
+    const outline = outlineCandidates.length ? await symbolMap(task.directory, outlineCandidates) : "";
     const text = fix ? [
       `Pair repair (${task.key}, round ${task.fixes}):`,
       "",
@@ -1428,120 +1689,18 @@ ${JSON.stringify(payload)}`,
       ...task.inputs?.length ? [`Reference files: ${JSON.stringify(task.inputs)}`] : [],
       ...task.checks?.length ? [`Pair will run these named checks after you finish: ${task.checks.join(", ")}.`] : [],
       ...project?.context && !task.continuedFrom ? [`Project conventions: ${String(project.context).slice(0, 1200)}`] : [],
-      ...outline2 ? ["", "Reference symbol map (use read with offset/limit instead of full-file reads):", outline2] : [],
+      ...outline ? ["", "Reference symbol map (use read with offset/limit instead of full-file reads):", outline] : [],
       "",
       spec
     ].join("\n");
     return dispatch(task, tool, text, fix ? void 0 : spec, { compactIfLarge: fix });
   }
-  async function allowRead(tool, paths) {
-    await ctx.permission.assert({
-      sessionID: tool.sessionID,
-      agent: tool.agent,
-      action: "read",
-      resources: paths,
-      source: { type: "tool", messageID: tool.messageID, id: tool.id },
-      save: []
-    });
-  }
-  async function dispatch(task, tool, text, baseline, { compactIfLarge = false } = {}) {
-    const parentID = tool.sessionID;
-    const sid = sessionOf(task);
-    try {
-      tool.signal.throwIfAborted();
-      if (baseline) await capture(task, baseline);
-      if (!task.created) {
-        const child = data(await ctx.session.create({
-          id: sid,
-          parentID,
-          agent: task.reviewOf ? reviewerAgent : workerAgent,
-          model: task.route,
-          title: `Pair: ${task.key}`,
-          metadata: { pairModeWorker: true, ...task.reviewOf && { pairReviewOf: task.reviewOf } }
-        }));
-        if (child.id !== sid || child.parentID !== parentID || !sameDirectory(child.location.directory, task.directory)) {
-          throw new PairError("OpenCode did not create the expected worker session.");
-        }
-      } else {
-        await ctx.session.switchModel({ sessionID: sid, model: task.route });
-        if (compactIfLarge && !task.reviewOf && ctx.session.compact) {
-          const usage2 = await contextUsage(sid);
-          if (usage2?.tokens >= workerCompactTokens) {
-            try {
-              await ctx.session.compact({ sessionID: sid });
-              if (ctx.session.wait) await ctx.session.wait({ sessionID: sid }, { signal: tool.signal });
-              if (task.spec) text = [
-                `Original assignment for ${task.key}:`,
-                `Exact writable files: ${JSON.stringify(task.files)}`,
-                `Reference files: ${JSON.stringify(task.inputs ?? [])}`,
-                task.spec,
-                "",
-                text
-              ].join("\n");
-              const refreshed = await session(sid);
-              if (refreshed?.time?.idle !== void 0) {
-                task.previousIdle = refreshed.time.idle;
-                await serial(async () => {
-                  const ledger = await state();
-                  const item = taskById(ledger, task.id);
-                  if (item) {
-                    item.previousIdle = refreshed.time.idle;
-                    await ctx.storage.set(ledgerKey, ledger);
-                  }
-                });
-              }
-            } catch (error) {
-              if (tool.signal.aborted) throw error;
-            }
-          }
-        }
-      }
-      await serial(async () => {
-        const ledger = await state();
-        const item = taskById(ledger, task.id);
-        item.created = true;
-        item.status = "queued";
-        await ctx.storage.set(ledgerKey, ledger);
-      });
-      tool.signal.throwIfAborted();
-      await ctx.session.prompt({
-        sessionID: sid,
-        id: task.messageID,
-        text,
-        delivery: "queue"
-      });
-    } catch (error) {
-      await serial(async () => {
-        const ledger = await state();
-        const item = taskById(ledger, task.id);
-        if (item?.attempts === task.attempts && active(item)) {
-          item.status = "interrupted";
-          if (item.reviewOf) {
-            const owner = taskById(ledger, item.reviewOf);
-            if (owner) owner.peer = { state: "incomplete" };
-          }
-          await ctx.storage.set(ledgerKey, ledger);
-        }
-      });
-      throw error;
-    } finally {
-      launches.delete(task.id);
-    }
-    const [root, config] = await Promise.all([state(), prefs()]);
-    return {
-      id: task.id,
-      replay: false,
-      worker: routeName(task.route),
-      ...task.continuedFrom ? { continuedFrom: task.continuedFrom } : {},
-      slots: Math.max(0, config.maxParallel - root[parentID].tasks.filter(active).length)
-    };
-  }
-  async function wait(id, signal, taskID) {
+  async function wait(id, signal, taskID, statusFn) {
     const started = Date.now();
     const joining = new Set(taskID ? [taskID] : []);
     while (true) {
       signal.throwIfAborted();
-      const view = await status(id, joining);
+      const view = await statusFn(id, joining);
       const root = (await state())[id];
       const pending = view.tasks.filter((item) => (!taskID || item.id === taskID) && (active(item) || item.status === "checking"));
       for (const item of pending) joining.add(item.id);
@@ -1560,12 +1719,12 @@ ${JSON.stringify(payload)}`,
       }));
     }
   }
-  async function waitAny(id, signal, taskIDs) {
+  async function waitAny(id, signal, taskIDs, statusFn) {
     const started = Date.now();
     const targetSet = new Set(taskIDs);
     while (true) {
       signal.throwIfAborted();
-      await status(id);
+      await statusFn(id);
       const root = (await state())[id];
       const targets = (root?.tasks ?? []).filter((task) => targetSet.has(task.id));
       const settled = targets.filter((task) => !reserved(task));
@@ -1596,16 +1755,11 @@ ${JSON.stringify(payload)}`,
       }
     }
   }
-  function find(root, input) {
-    const task = root?.tasks.find((item) => input.task_id ? item.id === input.task_id : input.request_id && item.request === input.request_id);
-    if (!task) throw new PairError("Select a task or request from this session.");
-    return task;
-  }
   async function block(tool, reason) {
     if (tool.agent !== workerAgent || !["scope", "decision", "environment"].includes(reason)) {
       throw new PairError("Only an active worker may report a blocker.");
     }
-    return serial(async () => {
+    return rt.serial(async () => {
       const ledger = await state();
       const task = workerFor(ledger, tool.sessionID);
       if (!task || !active(task)) throw new PairError("Worker is no longer active.");
@@ -1614,12 +1768,68 @@ ${JSON.stringify(payload)}`,
       return "Blocker recorded. Stop work and report what the Lead must resolve.";
     });
   }
+  return { allowRead, reconcile, cancelled, dispatch, launch, wait, waitAny, block };
+}
+
+// verify.js
+import { randomUUID as randomUUID2 } from "node:crypto";
+function extractWorkerReport(messages, detail) {
+  if (!Array.isArray(messages)) return "";
+  const last = messages.findLast((message) => message?.type === "assistant" || message?.type === "user");
+  if (last?.type !== "assistant") return "";
+  const text = typeof last.content === "string" ? last.content : Array.isArray(last.content) ? last.content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : "";
+  if (!text) return "";
+  const max = detail ? 2400 : 500;
+  if (text.length <= max) return text;
+  const note = detail ? "\n\u2026 [truncated]" : "\n\u2026 [truncated; call pair_result(detail=true)]";
+  const head = Math.floor((max - note.length) * 0.65);
+  const tail = max - note.length - head;
+  return `${text.slice(0, head)}${note}
+${text.slice(-tail)}`;
+}
+function createVerifier({
+  ctx,
+  rt,
+  state,
+  prefs,
+  session,
+  models,
+  rootSession,
+  assertLead,
+  catalog,
+  project,
+  vector,
+  runner,
+  statusFn,
+  leadContextHint
+}) {
+  function find(root, input) {
+    const task = root?.tasks.find((item) => input.task_id ? item.id === input.task_id : input.request_id && item.request === input.request_id);
+    if (!task) throw new PairError("Select a task or request from this session.");
+    return task;
+  }
+  function sameChecks(task) {
+    return !task.checks?.length || task.checkConfig === staticCheckConfig(catalog, task.checks, task.files);
+  }
+  function reviewable(ledger, id, input, native, agent, { allowRecover = false } = {}) {
+    const root = ledger[id];
+    assertLead(root, native, agent);
+    const task = find(root, input);
+    const allowedStatus = allowRecover ? ["review", "failed", "interrupted"].includes(task.status) && !task.reviewOf : task.status === "review";
+    if (!allowedStatus || !sameDirectory(task.directory, native.location.directory)) {
+      throw new PairError("Only a completed worker in this workspace awaiting review qualifies.");
+    }
+    if (rt.checking.has(task.id) || allTasks(ledger).some((other) => reserved(other) && conflicts(other, task))) {
+      throw new PairError("Another task owns or is checking these files.");
+    }
+    return task;
+  }
   async function verdict(tool, input) {
     const report = brief(input.report, "Independent findings");
     if (tool.agent !== reviewerAgent || !["pass", "changes", "blocked"].includes(input.state) || report.length > reviewVerdictMax) {
       throw new PairError(`Use a reviewer verdict with at most ${reviewVerdictMax} characters.`);
     }
-    return serial(async () => {
+    return rt.serial(async () => {
       const ledger = await state();
       const task = workerFor(ledger, tool.sessionID);
       if (!task?.reviewOf || !active(task) || task.verdict) throw new PairError("No outstanding review.");
@@ -1644,7 +1854,7 @@ ${JSON.stringify(payload)}`,
       save: [reviewerAgent],
       source: { type: "tool", messageID: tool.messageID, id: tool.id }
     });
-    await allowRead(tool, scope(owner));
+    await runner.allowRead(tool, scope(owner));
     const priorCandidate = owner.lastReviewID ? beforeLedger[id]?.tasks.find((item) => item.id === owner.lastReviewID && item.reviewOf === owner.id) : null;
     const [inventory, priorSession, projectContext] = await Promise.all([
       models(),
@@ -1653,7 +1863,7 @@ ${JSON.stringify(payload)}`,
     ]);
     const currentRev = await revisions(owner);
     if (currentRev.combined !== receipt.revision) throw new PairError("Stale revision. Reverify before review.");
-    const { task, reused } = await serial(async () => {
+    const { task, reused } = await rt.serial(async () => {
       const [ledger, config] = await Promise.all([state(), prefs()]);
       const root = ledger[id];
       const current = reviewable(ledger, id, input, native, tool.agent);
@@ -1670,14 +1880,14 @@ ${JSON.stringify(payload)}`,
         peer.route = route;
         peer.readPaths = scope(current);
         peer.targetRevision = current.revision;
-        peer.messageID = `msg_pair${randomUUID().replaceAll("-", "")}`;
+        peer.messageID = `msg_pair${randomUUID2().replaceAll("-", "")}`;
         peer.status = "starting";
         peer.attempts = (peer.attempts ?? 1) + 1;
         delete peer.verdict;
       } else {
         peer = {
-          id: `ses_pair${randomUUID().replaceAll("-", "")}`,
-          messageID: `msg_pair${randomUUID().replaceAll("-", "")}`,
+          id: `ses_pair${randomUUID2().replaceAll("-", "")}`,
+          messageID: `msg_pair${randomUUID2().replaceAll("-", "")}`,
           key: `review:${current.key}`,
           route,
           directory: current.directory,
@@ -1698,16 +1908,16 @@ ${JSON.stringify(payload)}`,
       current.reviewID = peer.id;
       current.lastReviewID = peer.id;
       current.peer = { state: "pending" };
-      launches.set(peer.id, true);
+      rt.launches.set(peer.id, true);
       try {
         await ctx.storage.set(ledgerKey, ledger);
       } catch (error) {
-        launches.delete(peer.id);
+        rt.launches.delete(peer.id);
         throw error;
       }
       return { task: peer, reused: canReuse };
     });
-    const [delta, outline2] = await Promise.all([
+    const [delta, outline] = await Promise.all([
       reviewDelta(owner, reused, 4e3),
       !reused ? symbolMap(owner.directory, owner.inputs ?? []) : ""
     ]);
@@ -1728,12 +1938,12 @@ ${JSON.stringify(payload)}`,
       `Checks: ${formatChecks(receipt.results)}`,
       ...project?.context ? ["", `Project conventions:
 ${String(project.context).slice(0, 1200)}`] : [],
-      ...outline2 ? ["", "Reference symbol map (use read with offset/limit):", outline2] : [],
+      ...outline ? ["", "Reference symbol map (use read with offset/limit):", outline] : [],
       "",
       formatReviewDelta(delta)
     ].join("\n");
-    await dispatch(task, tool, promptText);
-    await wait(id, tool.signal, task.id);
+    await runner.dispatch(task, tool, promptText);
+    await runner.wait(id, tool.signal, task.id, statusFn);
     await captureReview(owner);
   }
   async function result(id, input, tool) {
@@ -1741,11 +1951,11 @@ ${String(project.context).slice(0, 1200)}`] : [],
     let root = (await state())[id];
     let task = find(root, input);
     if (active(task)) {
-      await reconcile([task]);
+      await runner.reconcile([task]);
       root = (await state())[id];
       task = find(root, input);
     }
-    const failureOutput = task.verification?.state === "failed" ? checkOutputs.get(task.id) : void 0;
+    const failureOutput = task.verification?.state === "failed" ? rt.checkOutputs.get(task.id) : void 0;
     const receipt = {
       ...summary(task, root.tasks, config),
       files: task.files,
@@ -1760,15 +1970,15 @@ ${String(project.context).slice(0, 1200)}`] : [],
       receipt.next = "No repair rounds left. Do not call pair_fix. Lead: correct in scope, then pair_verify or pair_accept(verify=true), or report the blocker.";
     }
     if (tool && !task.reviewOf && task.revision && !reserved(task) && sameDirectory(task.directory, native.location.directory)) {
-      await allowRead(tool, task.paths);
+      await runner.allowRead(tool, task.paths);
       const diffLimit = input.detail ? 24e3 : task.peer?.state === "pass" ? 0 : 6e3;
       receipt.changes = await changes(task, diffLimit);
       if (ctx.session.context && task.status === "review") {
-        const messages = data(await ctx.session.context({ sessionID: sessionOf(task) }));
-        const last = messages.findLast((message) => message.type === "assistant" || message.type === "user");
-        if (last?.type === "assistant") {
-          const text = last.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
-          if (text) receipt.workerReport = text.slice(0, input.detail ? 2400 : 500);
+        try {
+          const messages = data(await ctx.session.context({ sessionID: sessionOf(task) }));
+          const report = extractWorkerReport(messages, input.detail);
+          if (report) receipt.workerReport = report;
+        } catch {
         }
       }
     }
@@ -1786,38 +1996,24 @@ ${String(project.context).slice(0, 1200)}`] : [],
     }
     return receipt;
   }
-  function sameChecks(task) {
-    return !task.checks?.length || task.checkConfig === digest(task.checks.map((name) => vector(task, name, { includePending: true })));
-  }
-  function reviewable(ledger, id, input, native, agent) {
-    const root = ledger[id];
-    assertLead(root, native, agent);
-    const task = find(root, input);
-    if (task.status !== "review" || !sameDirectory(task.directory, native.location.directory)) {
-      throw new PairError("Only a completed worker in this workspace awaiting review qualifies.");
-    }
-    if (checking.has(task.id) || allTasks(ledger).some((other) => reserved(other) && conflicts(other, task))) {
-      throw new PairError("Another task owns or is checking these files.");
-    }
-    return task;
-  }
   async function verify(input, tool) {
     const id = tool.sessionID;
     const native = await rootSession(id);
-    const task = await serial(async () => {
+    const task = await rt.serial(async () => {
       const ledger = await state();
-      const task2 = reviewable(ledger, id, input, native, tool.agent);
+      const task2 = reviewable(ledger, id, input, native, tool.agent, { allowRecover: input.recover === true });
       if (!sameChecks(task2)) {
         throw new PairError("Configured checks changed. Start a new contract.");
       }
       if (input.brief && !task2.spec) task2.spec = brief(input.brief, "Original brief");
+      if (input.recover === true) recoverTaskForVerify(task2);
       task2.verification = { state: "stale" };
       await ctx.storage.set(ledgerKey, ledger);
-      checking.add(task2.id);
+      rt.checking.add(task2.id);
       return task2;
     });
     try {
-      await checkSerial(async () => {
+      await rt.checkSerial(async () => {
         const before = await revisions(task);
         const rawResults = [];
         for (const name of task.checks ?? []) {
@@ -1834,16 +2030,15 @@ ${String(project.context).slice(0, 1200)}`] : [],
         const needsReview = outputsChanged || changedDuringRun ? await requiresReview(task) : task.needsReview;
         const outcome = changedDuringRun ? "stale" : !rawResults.length ? "unverified" : rawResults.every((check) => check.code === 0 && !check.error) ? "verified" : "failed";
         const failureOutput = outcome === "failed" ? rawResults.at(-1)?.output : void 0;
-        if (failureOutput) checkOutputs.set(task.id, failureOutput);
-        else checkOutputs.delete(task.id);
+        if (failureOutput) rt.setCheckOutput(task.id, failureOutput);
+        else rt.clearCheckOutput(task.id);
         const results = rawResults.map(({ output: _omitted, ...stored }) => stored);
-        await serial(async () => {
+        await rt.serial(async () => {
           const ledger = await state();
           const current = find(ledger[id], input);
           if (current.attempts !== task.attempts || current.status !== "review") throw new PairError("Task changed during verification.");
           if (outputsChanged || changedDuringRun) {
-            delete current.peer;
-            delete current.reviewID;
+            invalidatePeerReview(current);
           } else if (current.revision !== after.combined && current.reviewID) {
             const reviewer = taskById(ledger, current.reviewID);
             if (reviewer) reviewer.targetRevision = after.combined;
@@ -1856,32 +2051,35 @@ ${String(project.context).slice(0, 1200)}`] : [],
         });
       });
     } finally {
-      checking.delete(task.id);
+      rt.checking.delete(task.id);
     }
     return result(id, input);
   }
   async function finish(target, tool, recheck = false) {
     const rootID = tool.sessionID;
     const failures = /* @__PURE__ */ new Set();
-    if (recheck && target.review === "independent") {
+    if (recheck && (target.recover === true || target.review === "independent")) {
       const native = await rootSession(rootID);
-      await serial(async () => {
+      await rt.serial(async () => {
         const ledger = await state();
-        const task = reviewable(ledger, rootID, target, native, tool.agent);
-        task.review = "independent";
-        task.needsReview = true;
+        const task = reviewable(ledger, rootID, target, native, tool.agent, { allowRecover: target.recover === true });
+        if (target.recover === true) recoverTaskForVerify(task);
+        if (target.review === "independent") {
+          task.review = "independent";
+          task.needsReview = true;
+        }
         if (target.brief && !task.spec) task.spec = brief(target.brief, "Original brief");
         await ctx.storage.set(ledgerKey, ledger);
       });
     }
     while (true) {
-      await wait(rootID, tool.signal, target.task_id);
+      await runner.wait(rootID, tool.signal, target.task_id, statusFn);
       const root = (await state())[rootID];
       const task = find(root, target);
       if (!root.enabled || task.status !== "review" || task.blocker) break;
-      if (task.reviewID && task.peer?.state === "pending") await wait(rootID, tool.signal, task.reviewID);
+      if (task.reviewID && task.peer?.state === "pending") await runner.wait(rootID, tool.signal, task.reviewID, statusFn);
       let checked = await result(rootID, target);
-      const escalateOnly = recheck && target.review === "independent" && checked.verification !== "stale" && (!checked.checks.length || checked.verification === "verified");
+      const escalateOnly = recheck && target.review === "independent" && !target.recover && checked.verification !== "stale" && (!checked.checks.length || checked.verification === "verified");
       if (recheck && !escalateOnly || checked.checks.length && checked.verification === "unverified") {
         checked = await verify(target, tool);
       }
@@ -1891,7 +2089,7 @@ ${String(project.context).slice(0, 1200)}`] : [],
         const failure = checked.results.at(-1);
         if (!failure || failure.error || [126, 127, 9009].includes(failure.code)) break;
         fingerprint = failure.fingerprint;
-        const output2 = checkOutputs.get(task.id);
+        const output2 = rt.checkOutputs.get(task.id);
         spec = [
           `Check ${failure.name} exited ${failure.code}.`,
           ...output2 ? ["Failure output (tail):", output2] : [`Reproduce with: ${JSON.stringify(vector(task, failure.name))}.`],
@@ -1912,10 +2110,16 @@ ${checked.reviewer.report}`;
       const next = modelRef((await prefs()).worker, await models(), "Worker");
       if (!sameModel(task.route, next)) break;
       failures.add(fingerprint);
-      await launch({ ...target, attempt: checked.attempts, spec, fromAuto: true }, tool, true);
+      await runner.launch({
+        ...target,
+        attempt: checked.attempts,
+        spec,
+        fromAuto: true,
+        ...task.effort ? { effort: task.effort } : {}
+      }, tool, true);
     }
     const receipt = await result(rootID, target, tool);
-    await serial(async () => {
+    await rt.serial(async () => {
       const ledger = await state();
       const current = find(ledger[rootID], target);
       if (current.attempts === receipt.attempts && !reserved(current)) {
@@ -1925,156 +2129,114 @@ ${checked.reviewer.report}`;
     });
     return receipt;
   }
-  async function run(input, tool) {
-    const { id, replay } = await launch(input, tool, false);
-    const target = { task_id: id };
-    const bgController = new AbortController();
-    const bgTool = { ...tool, signal: bgController.signal };
-    const work = (async () => {
-      if (replay) {
-        await wait(tool.sessionID, bgController.signal, id);
-        return result(tool.sessionID, target, bgTool);
-      }
-      return finish(target, bgTool);
-    })();
-    return awaitOrYield(
-      tool.sessionID,
-      tool.signal,
-      bgController,
-      work,
-      async () => {
-        const { pending, ready, slots } = await status(tool.sessionID);
-        return {
-          yieldedForUser: true,
-          task_id: id,
-          pending,
-          ready,
-          slots,
-          note: "User sent a message while the worker continues in the background (not stopped). Answer the user now; Pair will wake you automatically when the worker finishes."
-        };
-      },
-      async (receipt, error) => {
-        if (error) {
-          await notifyBackground(tool.sessionID, `Background pair_run failed (${id})`, { task_id: id, error: error.message });
-        } else {
-          await notifyBackground(tool.sessionID, `Background pair_run finished (${receipt.key ?? id}: ${receipt.status})`, receipt);
-        }
-      }
-    );
-  }
-  async function quick(input, tool) {
-    const receipt = await run({ ...input, files: [input.file], _quick: true }, tool);
-    if (receipt?.yieldedForUser) return receipt;
-    const delta = receipt.changes;
-    const file = delta?.files?.[0];
-    const required = project?.quickAccept?.[input.file];
-    if (input.auto_accept === true && typeof required === "string" && required !== "python-syntax" && receipt.status === "review" && receipt.verification === "verified" && receipt.attempts === 1 && !receipt.blocker && !receipt.peer && receipt.checks.includes(required) && file?.file === input.file && file.added + file.removed <= 12 && !delta.truncated && !delta.diff.includes("/dev/null")) {
-      await accept(tool.sessionID, tool.agent, {
-        task_id: receipt.id,
-        revision: receipt.revision,
-        evidence: `Automatic quick acceptance: ${input.file}, +${file.added} -${file.removed}; passed ${receipt.checks.join(", ")}.`
-      }, true);
-      receipt.status = "accepted";
-      receipt.automatic = true;
-    }
-    return receipt;
-  }
-  async function join2(input, tool) {
-    const root = (await state())[tool.sessionID];
-    if (!root?.enabled) return wait(tool.sessionID, tool.signal, input.task_id);
-    const jobs = input.task_id ? [find(root, input)] : root.tasks.filter((task) => !task.reviewOf && (active(task) || task.startedAt && !task.delivered && task.status !== "accepted"));
-    if (jobs.some((task) => task.reviewOf)) throw new PairError("Join the implementation task, not its reviewer.");
-    if (!jobs.length) {
-      const { pending, ready, slots } = await status(tool.sessionID);
-      return { pending, ready, slots, tasks: [] };
-    }
-    const bgController = new AbortController();
-    const bgTool = { ...tool, signal: bgController.signal };
-    const work = (async () => {
-      let targets = jobs;
-      if (input.any === true && !input.task_id && jobs.length > 1) {
-        targets = await waitAny(tool.sessionID, bgController.signal, jobs.map((job) => job.id));
-      }
-      const tasks = await Promise.all(targets.map((job) => finish({ task_id: job.id }, bgTool)));
-      const { pending, ready, slots } = await status(tool.sessionID);
-      return { pending, ready, slots, tasks };
-    })();
-    return awaitOrYield(
-      tool.sessionID,
-      tool.signal,
-      bgController,
-      work,
-      async () => {
-        const { pending, ready, slots } = await status(tool.sessionID);
-        return {
-          yieldedForUser: true,
-          pending,
-          ready,
-          slots,
-          running: jobs.map((job) => job.key),
-          note: "User sent a message while workers continue in the background (not stopped). Answer the user now; Pair will wake you automatically when they finish."
-        };
-      },
-      async (summaryRes, error) => {
-        if (error) {
-          await notifyBackground(tool.sessionID, "Background pair_wait failed", { error: error.message });
-        } else {
-          await notifyBackground(tool.sessionID, `Background Pair workers finished (${summaryRes.tasks.length} task(s))`, summaryRes);
-        }
-      }
-    );
-  }
-  async function leadContextHint(rootID) {
-    const root = (await state())[rootID];
-    if (!root || root.tasks.some(reserved)) return void 0;
-    const usage2 = await contextUsage(rootID);
-    if (!usage2 || usage2.tokens < leadCompactTokens) return void 0;
-    return `Lead context is ~${Math.round(usage2.tokens / 1e3)}K tokens. Pair can compact at a completed milestone or idle.`;
-  }
-  async function outline(input, tool) {
-    const root = await rootSession(tool.sessionID);
-    assertLead((await state())[tool.sessionID], root, tool.agent);
-    const paths = fileScope(root.location.directory, input.files);
-    await allowRead(tool, paths);
-    const files = await Promise.all(input.files.map(async (file) => {
-      const map = await symbolMap(root.location.directory, [file], { minimum: 0, query: input.query?.trim() });
-      return map || `${file}: no index available; use read or grep.`;
-    }));
-    return files.join("\n\n");
-  }
   async function checkIntegration(names, ids, tool) {
     const id = tool.sessionID;
     const native = await rootSession(id);
-    const tasks = await serial(async () => {
+    const tasks = await rt.serial(async () => {
       const ledger = await state();
       assertLead(ledger[id], native, tool.agent);
       const tasks2 = [...ids].map((taskID) => find(ledger[id], { task_id: taskID }));
       if (tasks2.some((task) => reserved(task) || !sameDirectory(task.directory, native.location.directory) || allTasks(ledger).some((other) => reserved(other) && conflicts(other, task)))) return null;
-      for (const task of tasks2) checking.add(task.id);
+      for (const task of tasks2) rt.checking.add(task.id);
       return tasks2;
     });
     if (!tasks) return { state: "blocked", reason: "Batch files are busy or the workspace changed." };
     try {
-      return await checkSerial(async () => {
-        const snapshot3 = async () => digest(await Promise.all(tasks.map(revisions)));
-        const before = await snapshot3();
+      return await rt.checkSerial(async () => {
+        const snapshot2 = async () => digest(await Promise.all(tasks.map(revisions)));
+        const before = await snapshot2();
         const results = [];
         for (const name of names) {
           tool.signal.throwIfAborted();
-          const result2 = await runCheck(ctx, tool, name, catalog.get(name), native.location.directory);
+          const checkResult = await runCheck(ctx, tool, name, catalog.get(name), native.location.directory);
           tool.signal.throwIfAborted();
-          results.push(result2);
-          if (result2.code !== 0 || result2.error) break;
+          results.push(checkResult);
+          if (checkResult.code !== 0 || checkResult.error) break;
         }
-        const state2 = before !== await snapshot3() ? "stale" : results.every((r) => r.code === 0 && !r.error) ? "passed" : "failed";
-        return { state: state2, results };
+        const checkState = before !== await snapshot2() ? "stale" : results.every((r) => r.code === 0 && !r.error) ? "passed" : "failed";
+        return { state: checkState, results };
       });
     } finally {
-      for (const task of tasks) checking.delete(task.id);
+      for (const task of tasks) rt.checking.delete(task.id);
     }
   }
+  async function acceptOne(id, agent, input, automatic = false, tool = null) {
+    const evidence = brief(input.evidence, "Actual review and verification results");
+    if (evidence.length < 12) throw new PairError("Describe the inspected change and actual check results.");
+    if (input.verify === true) {
+      if (!tool) throw new PairError("Verification requires an active tool context.");
+      const fresh = await verify({ task_id: input.task_id }, tool);
+      input = { ...input, revision: fresh.revision };
+    } else if (typeof input.revision !== "string" || !input.revision) {
+      throw new PairError("Supply the reviewed revision from the receipt, or set verify=true after a direct Lead tweak.");
+    }
+    const [native, before] = await Promise.all([rootSession(id), state()]);
+    const target = find(before[id], input);
+    await runner.reconcile(allTasks(before).filter((task) => active(task) && (task.id === target.id || conflicts(task, target))));
+    const candidate = reviewable(await state(), id, input, native, agent);
+    const observed = (await revisions(candidate)).combined;
+    return rt.serial(async () => {
+      const ledger = await state();
+      const task = reviewable(ledger, id, input, native, agent);
+      if (task.blocker) throw new PairError("Resolve the reported blocker with a narrowed fix or a new task.");
+      if (task.attempts !== candidate.attempts || task.revision !== observed || input.revision !== observed || task.verification?.state === "stale") throw new PairError("Stale revision. Run pair_verify (or pair_accept with verify=true) and review the current changes.");
+      if (task.checks?.length && (task.verification?.state !== "verified" || !sameChecks(task))) {
+        throw new PairError("Configured checks must pass for this revision before acceptance.");
+      }
+      if (task.needsReview && task.peer?.state !== "pass") throw new PairError("Independent review must pass for this revision.");
+      task.status = "accepted";
+      task.acceptedAt = Date.now();
+      task.automatic = automatic;
+      task.evidence = evidence;
+      await ctx.storage.set(ledgerKey, ledger);
+      forget(task.id);
+      rt.clearCheckOutput(task.id);
+      return summary(task);
+    });
+  }
+  async function accept(id, agent, input, automatic = false, tool = null) {
+    if (Array.isArray(input.tasks)) {
+      if (!input.tasks.length || input.tasks.length > 16) throw new PairError("Batch pair_accept takes between 1 and 16 tasks.");
+      const accepted = [];
+      for (const item of input.tasks) {
+        const merged = { ...item, evidence: item.evidence ?? input.evidence, verify: item.verify ?? input.verify };
+        accepted.push(await acceptOne(id, agent, merged, automatic, tool));
+      }
+      const contextHint2 = automatic ? void 0 : await leadContextHint(id);
+      return { accepted, ...contextHint2 ? { contextHint: contextHint2 } : {} };
+    }
+    const resultSummary = await acceptOne(id, agent, input, automatic, tool);
+    const contextHint = automatic ? void 0 : await leadContextHint(id);
+    return contextHint ? { ...resultSummary, contextHint } : resultSummary;
+  }
+  return { find, sameChecks, reviewable, verdict, review, result, verify, finish, checkIntegration, acceptOne, accept };
+}
+
+// batch.js
+function batchRequestId(batchID, key, explicit) {
+  if (!batchID) return explicit;
+  const combined = `${batchID}-${key}`;
+  if (combined.length <= 64) return combined;
+  const hash = digest([batchID, key]).slice(0, 8);
+  return `${batchID.slice(0, 24)}-${key.slice(0, 30)}-${hash}`;
+}
+function createBatcher({
+  state,
+  prefs,
+  rootSession,
+  assertLead,
+  catalog,
+  project,
+  runner,
+  verifier,
+  yielder,
+  statusFn,
+  maybeCompactLead,
+  leadContextHint
+}) {
   async function batch(input, tool) {
     const rootID = tool.sessionID;
+    const startSeq = yielder.currentUserSeq(rootID);
     if (!Array.isArray(input.tasks) || input.tasks.length < 1 || input.tasks.length > 12) {
       throw new PairError("pair_batch requires between 1 and 12 tasks.");
     }
@@ -2094,7 +2256,7 @@ ${checked.reviewer.report}`;
     const defaultReview = before[rootID].pinned?.defaultReview ?? currentPrefs.defaultReview ?? "lead";
     const nodes = /* @__PURE__ */ new Map();
     for (const item of input.tasks) {
-      const request_id = batchID ? `${batchID}-${item.task_key}`.slice(0, 64) : item.request_id;
+      const request_id = batchRequestId(batchID, item.task_key, item.request_id);
       const normalized = {
         ...item,
         ...request_id ? { request_id } : {},
@@ -2136,6 +2298,10 @@ Shared interfaces: ${interfaces}` } : {}
       }
     }
     if (visited !== nodes.size) throw new PairError("Batch task dependencies contain a cycle.");
+    const batchNodes = [...nodes.values()];
+    const rootTasks = before[rootID]?.tasks ?? [];
+    const toReconcile = allTasks(before).filter((task) => active(task) && (rootTasks.includes(task) || batchNodes.some((node) => conflicts(task, node.fields))));
+    if (toReconcile.length) await runner.reconcile(toReconcile);
     const statusByKey = new Map([...nodes.keys()].map((k) => [k, "pending"]));
     const taskIdByKey = /* @__PURE__ */ new Map();
     const resultsByKey = /* @__PURE__ */ new Map();
@@ -2159,10 +2325,10 @@ Shared interfaces: ${interfaces}` } : {}
     const executeNode = async (node, taskID, replay) => {
       let receipt;
       if (replay) {
-        await wait(rootID, bgController.signal, taskID);
-        receipt = await result(rootID, { task_id: taskID }, bgTool);
+        await runner.wait(rootID, bgController.signal, taskID, statusFn);
+        receipt = await verifier.result(rootID, { task_id: taskID }, bgTool);
       } else {
-        receipt = await finish({ task_id: taskID }, bgTool);
+        receipt = await verifier.finish({ task_id: taskID }, bgTool);
       }
       let ok = receipt.status === "accepted" && receipt.verification !== "stale";
       let autoAccepted = false;
@@ -2178,7 +2344,7 @@ Shared interfaces: ${interfaces}` } : {}
             const checkSummary = behavioral ? `passed ${receipt.checks.join(", ")}` : docOnly ? "docs/config-only diff" : "independent review passed";
             const peerSummary = receipt.peer === "pass" && behavioral ? "; independent review passed" : "";
             const deltaSummary = receipt.changes?.files?.length ? receipt.changes.files.map((f) => f.unavailable ? f.file : `${f.file}(+${f.added}/-${f.removed})`).join(", ") : receipt.files.join(", ");
-            await accept(rootID, tool.agent, {
+            await verifier.accept(rootID, tool.agent, {
               task_id: receipt.id,
               revision: receipt.revision,
               evidence: `Batch auto-accept: ${deltaSummary}; ${checkSummary}${peerSummary}.`
@@ -2198,88 +2364,95 @@ Shared interfaces: ${interfaces}` } : {}
       return { key: node.key, receipt, ok, autoAccepted };
     };
     const runBatch = async () => {
-      while (true) {
-        bgController.signal.throwIfAborted();
-        let cascaded = true;
-        while (cascaded) {
-          cascaded = false;
+      try {
+        while (true) {
+          bgController.signal.throwIfAborted();
+          let cascaded = true;
+          while (cascaded) {
+            cascaded = false;
+            for (const node of nodes.values()) {
+              if (statusByKey.get(node.key) !== "pending") continue;
+              const badDep = node.after.find((dep) => ["failed", "skipped"].includes(statusByKey.get(dep)));
+              if (badDep) {
+                markSkipped(node.key, `Dependency "${badDep}" did not succeed.`);
+                cascaded = true;
+              } else if (stopOnFailure && anyFailed) {
+                markSkipped(node.key, "Stopped after earlier batch failure.");
+                cascaded = true;
+              }
+            }
+          }
+          const [latestLedger, config] = await Promise.all([state(), prefs()]);
+          const latestRootTasks = latestLedger[rootID]?.tasks ?? [];
+          let freeSlots = Math.max(0, config.maxParallel - latestRootTasks.filter(active).length);
           for (const node of nodes.values()) {
             if (statusByKey.get(node.key) !== "pending") continue;
-            const badDep = node.after.find((dep) => ["failed", "skipped"].includes(statusByKey.get(dep)));
-            if (badDep) {
-              markSkipped(node.key, `Dependency "${badDep}" did not succeed.`);
-              cascaded = true;
-            } else if (stopOnFailure && anyFailed) {
-              markSkipped(node.key, "Stopped after earlier batch failure.");
-              cascaded = true;
+            if (!node.after.every((dep) => statusByKey.get(dep) === "done")) continue;
+            const isReplay = !!(node.fields.request && latestRootTasks.some((item) => item.request === node.fields.request));
+            if (!isReplay && freeSlots <= 0) continue;
+            if (overlapsRunning(node.fields)) continue;
+            const extConflict = !isReplay && allTasks(latestLedger).some((item) => reserved(item) && conflicts(item, node.fields));
+            if (extConflict) continue;
+            if (!autoAccept) {
+              const unacceptedOverlap = [...resultsByKey.entries()].find(([doneKey, res]) => {
+                if (res?.receipt?.status !== "review") return false;
+                const doneNode = nodes.get(doneKey);
+                return doneNode && conflicts(doneNode.fields, node.fields);
+              });
+              if (unacceptedOverlap) {
+                markSkipped(node.key, `Overlaps unaccepted task "${unacceptedOverlap[0]}" (auto_accept=false). Accept it first, then run ${node.key}.`);
+                continue;
+              }
             }
-          }
-        }
-        const [latestLedger, config] = await Promise.all([state(), prefs()]);
-        let freeSlots = Math.max(0, config.maxParallel - (latestLedger[rootID]?.tasks.filter(active).length ?? 0));
-        for (const node of nodes.values()) {
-          if (freeSlots <= 0) break;
-          if (statusByKey.get(node.key) !== "pending") continue;
-          if (!node.after.every((dep) => statusByKey.get(dep) === "done")) continue;
-          if (overlapsRunning(node.fields)) continue;
-          const extConflict = allTasks(latestLedger).some((item) => reserved(item) && conflicts(item, node.fields));
-          if (extConflict) continue;
-          if (!autoAccept) {
-            const unacceptedOverlap = [...resultsByKey.entries()].find(([doneKey, res]) => {
-              if (res?.receipt?.status !== "review") return false;
-              const doneNode = nodes.get(doneKey);
-              return doneNode && conflicts(doneNode.fields, node.fields);
+            const warmDep = [...node.after].reverse().find((dep) => {
+              const depNode = nodes.get(dep);
+              return taskIdByKey.has(dep) && depNode && conflicts(depNode.fields, node.fields);
             });
-            if (unacceptedOverlap) {
-              markSkipped(node.key, `Overlaps unaccepted task "${unacceptedOverlap[0]}" (auto_accept=false). Accept it first, then run ${node.key}.`);
-              continue;
-            }
-          }
-          const warmDep = [...node.after].reverse().find((dep) => {
-            const depNode = nodes.get(dep);
-            return taskIdByKey.has(dep) && depNode && conflicts(depNode.fields, node.fields);
-          });
-          const launchInput = {
-            ...node.input,
-            ...warmDep && !node.input.continue_from ? { continue_from: taskIdByKey.get(warmDep) } : {}
-          };
-          try {
-            const launched = await launch(launchInput, bgTool, false);
-            statusByKey.set(node.key, "running");
-            taskIdByKey.set(node.key, launched.id);
-            runningFields.set(node.key, node.fields);
-            freeSlots--;
-            const promise = executeNode(node, launched.id, launched.replay).catch((error) => {
+            const launchInput = {
+              ...node.input,
+              ...warmDep && !node.input.continue_from ? { continue_from: taskIdByKey.get(warmDep) } : {}
+            };
+            try {
+              const launched = await runner.launch(launchInput, bgTool, false);
+              statusByKey.set(node.key, "running");
+              taskIdByKey.set(node.key, launched.id);
+              runningFields.set(node.key, node.fields);
+              if (!launched.replay) freeSlots--;
+              const promise = executeNode(node, launched.id, launched.replay).catch((error) => {
+                if (bgController.signal.aborted) throw error;
+                return { key: node.key, error: error.message, ok: false, autoAccepted: false };
+              });
+              inFlight.set(node.key, promise);
+            } catch (error) {
               if (bgController.signal.aborted) throw error;
-              return { key: node.key, error: error.message, ok: false, autoAccepted: false };
-            });
-            inFlight.set(node.key, promise);
-          } catch (error) {
-            if (bgController.signal.aborted) throw error;
-            statusByKey.set(node.key, "failed");
-            anyFailed = true;
-            resultsByKey.set(node.key, { key: node.key, status: "failed", error: error.message });
-          }
-        }
-        if (!inFlight.size) {
-          for (const node of nodes.values()) {
-            if (statusByKey.get(node.key) === "pending") {
-              markSkipped(node.key, "Blocked by active external file claims or slot limit.");
+              statusByKey.set(node.key, "failed");
+              anyFailed = true;
+              resultsByKey.set(node.key, { key: node.key, status: "failed", error: error.message });
             }
           }
-          break;
+          if (!inFlight.size) {
+            for (const node of nodes.values()) {
+              if (statusByKey.get(node.key) === "pending") {
+                markSkipped(node.key, "Blocked by active external file claims or slot limit.");
+              }
+            }
+            break;
+          }
+          const settled = await Promise.race([...inFlight.values()]);
+          inFlight.delete(settled.key);
+          runningFields.delete(settled.key);
+          if (settled.ok) {
+            statusByKey.set(settled.key, "done");
+            resultsByKey.set(settled.key, settled);
+          } else {
+            statusByKey.set(settled.key, "failed");
+            anyFailed = true;
+            resultsByKey.set(settled.key, settled);
+          }
         }
-        const settled = await Promise.race([...inFlight.values()]);
-        inFlight.delete(settled.key);
-        runningFields.delete(settled.key);
-        if (settled.ok) {
-          statusByKey.set(settled.key, "done");
-          resultsByKey.set(settled.key, settled);
-        } else {
-          statusByKey.set(settled.key, "failed");
-          anyFailed = true;
-          resultsByKey.set(settled.key, settled);
-        }
+      } finally {
+        for (const promise of inFlight.values()) promise.catch(() => {
+        });
       }
       const accepted = [];
       const needsAttention = [];
@@ -2337,8 +2510,8 @@ Shared interfaces: ${interfaces}` } : {}
           });
         }
       }
-      const finished = [...statusByKey.values()].every((status2) => status2 === "done");
-      const integration = !integrationChecks.length ? void 0 : finished ? await checkIntegration(integrationChecks, batchTaskIds, bgTool) : { state: "skipped", reason: "Resolve incomplete tasks before integration." };
+      const finished = [...statusByKey.values()].every((status) => status === "done");
+      const integration = !integrationChecks.length ? void 0 : finished ? await verifier.checkIntegration(integrationChecks, batchTaskIds, bgTool) : { state: "skipped", reason: "Resolve incomplete tasks before integration." };
       const finalLedger = (await state())[rootID];
       const batchWorkers = (finalLedger?.tasks ?? []).filter((t) => batchTaskIds.has(t.id) || batchTaskIds.has(t.reviewOf));
       const contextHint = await leadContextHint(rootID);
@@ -2361,7 +2534,7 @@ Shared interfaces: ${interfaces}` } : {}
         ...contextHint ? { contextHint } : {}
       };
     };
-    return awaitOrYield(
+    return yielder.awaitOrYield(
       rootID,
       tool.signal,
       bgController,
@@ -2377,17 +2550,374 @@ Shared interfaces: ${interfaces}` } : {}
       }),
       async (batchSummary, error) => {
         if (error) {
-          await notifyBackground(rootID, `Background pair_batch failed${batchID ? ` (${batchID})` : ""}`, { error: error.message });
+          await yielder.notifyBackground(rootID, `Background pair_batch failed${batchID ? ` (${batchID})` : ""}`, { error: error.message });
         } else {
+          if (batchSummary.ok && batchSummary.contextHint) await maybeCompactLead(rootID);
           const s = batchSummary.totals;
-          await notifyBackground(
+          await yielder.notifyBackground(
             rootID,
             `Background pair_batch finished (${s.accepted}/${s.total} accepted${s.needsAttention ? `, ${s.needsAttention} need attention` : ""}${batchSummary.integration ? `, integration: ${batchSummary.integration.state}` : ""})`,
             batchSummary
           );
         }
-      }
+      },
+      startSeq
     );
+  }
+  return { batch };
+}
+
+// coordinator.js
+function coordinator(ctx) {
+  const rt = getRuntime(ctx.location.directory);
+  const project = Object.entries(ctx.options?.projects ?? {}).find(([path]) => sameDirectory(path, ctx.location.directory))?.[1];
+  const catalog = commands({ ...ctx.options, ...project, checks: { ...ctx.options?.checks, ...project?.checks } });
+  const vector = (task, name, opts) => checkVector(name, catalog, task.files, task.directory, { ...opts, checks: task.checks });
+  const prefsKey = `settings-v1:${ctx.location.directory}`;
+  const state = async () => await ctx.storage.get(ledgerKey) ?? {};
+  const prefs = async () => {
+    const saved = await ctx.storage.get(prefsKey);
+    if (!saved) return { ...settings(ctx.options), revision: 0 };
+    return {
+      ...settings({ defaultReview: "lead", reviewer: "", ...saved }),
+      revision: Number.isSafeInteger(saved.revision) && saved.revision >= 0 ? saved.revision : 0
+    };
+  };
+  const session = async (id) => data(await ctx.session.get({ sessionID: id }));
+  const models = async () => data(await ctx.model.list({ types: ["chat"] }));
+  async function contextUsage(sessionID) {
+    if (!ctx.session.context) return void 0;
+    try {
+      return lastInputUsage(data(await ctx.session.context({ sessionID })));
+    } catch {
+      return void 0;
+    }
+  }
+  const compactingLeads = /* @__PURE__ */ new Set();
+  const lastCompact = /* @__PURE__ */ new Map();
+  async function maybeCompactLead(sessionID) {
+    if (!ctx.session.compact || compactingLeads.has(sessionID)) return false;
+    compactingLeads.add(sessionID);
+    try {
+      const root = (await state())[sessionID];
+      if (!root?.enabled || root.tasks.some(reserved)) return false;
+      const currentUsage = await contextUsage(sessionID);
+      if (!currentUsage || currentUsage.tokens < leadCompactTokens) return false;
+      if (currentUsage.step != null && lastCompact.get(sessionID) === currentUsage.step) return false;
+      const current = (await state())[sessionID];
+      if (!current?.enabled || current.tasks.some(reserved)) return false;
+      await ctx.session.compact({ sessionID });
+      if (currentUsage.step != null) boundedSet(lastCompact, sessionID, currentUsage.step, 128);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      compactingLeads.delete(sessionID);
+    }
+  }
+  async function leadContextHint(rootID) {
+    const root = (await state())[rootID];
+    if (!root || root.tasks.some(reserved)) return void 0;
+    const currentUsage = await contextUsage(rootID);
+    if (!currentUsage || currentUsage.tokens < leadCompactTokens) return void 0;
+    return `Lead context is ~${Math.round(currentUsage.tokens / 1e3)}K tokens. Pair can compact at a completed milestone or idle.`;
+  }
+  async function rootSession(id) {
+    if (typeof id !== "string" || !/^ses[a-zA-Z0-9_-]{1,125}$/.test(id)) throw new PairError("Invalid OpenCode session ID.");
+    const root = await session(id);
+    if (root.parentID || root.metadata?.pairModeWorker || !sameDirectory(root.location.directory, ctx.location.directory)) {
+      throw new PairError("Pair Mode is available only in the root session's current location.");
+    }
+    return root;
+  }
+  function routes(config, inventory) {
+    modelRef(config.worker, inventory, "Worker");
+    if (config.reviewer) modelRef(config.reviewer, inventory, "Reviewer");
+    return {
+      lead: modelRef(config.lead, inventory, "Lead"),
+      leadNote: config.leadNote,
+      workerNote: config.workerNote,
+      defaultReview: config.defaultReview ?? "lead"
+    };
+  }
+  function assertLead(root, native, agent) {
+    if (rt.toggling.has(native.id)) throw new PairError("Pair Mode is switching.");
+    if (!root?.enabled) throw new PairError("Enable Pair Mode with /pair on first.");
+    if (agent === "plan" || native.agent === "plan") throw new PairError("Leave OpenCode's Plan agent before implementing.");
+    if (!sameRoute(native.model, root.pinned.lead)) {
+      throw new PairError("The session model differs from the pinned Lead route. Restore it or turn Pair Mode off.");
+    }
+  }
+  const yielder = createYieldManager(ctx);
+  const runner = createRunner({
+    ctx,
+    rt,
+    state,
+    prefs,
+    session,
+    models,
+    contextUsage,
+    rootSession,
+    assertLead,
+    catalog,
+    project
+  });
+  function snapshot2(root, config, native, joining) {
+    const pinned = root?.enabled ? root.pinned : void 0;
+    const tasks = root?.tasks ?? [];
+    const current = tasks.filter(reserved);
+    const jobs = tasks.filter((task) => !task.reviewOf);
+    const reviewTasks = tasks.filter((task) => task.reviewOf);
+    const completed = tasks.filter((task) => !reserved(task) && (!task.reviewOf || joining?.has(task.id)));
+    const history = joining?.size ? completed.filter((task) => joining.has(task.id)) : completed.slice(-10).reverse();
+    return {
+      enabled: !!root?.enabled,
+      busy: busy(native),
+      lead: pinned ? routeName(pinned.lead) : config.lead,
+      worker: config.worker,
+      reviewer: config.reviewer || config.worker,
+      defaultReview: (pinned ?? config).defaultReview ?? "lead",
+      settingsChanged: !!pinned && (routeName(pinned.lead) !== config.lead || (pinned.defaultReview ?? "lead") !== (config.defaultReview ?? "lead") || pinned.leadNote !== config.leadNote || pinned.workerNote !== config.workerNote),
+      tasks: [...current, ...history].map((task) => summary(task, tasks, config)),
+      total: jobs.length,
+      pending: current.length,
+      slots: Math.max(0, config.maxParallel - tasks.filter(active).length),
+      ready: jobs.filter((task) => task.status === "review").length,
+      stats: {
+        accepted: jobs.filter((task) => task.status === "accepted").length,
+        firstPass: jobs.filter((task) => task.status === "accepted" && task.attempts === 1).length,
+        fixes: jobs.reduce((n, task) => n + task.fixes, 0),
+        reviews: reviewTasks.reduce((n, task) => n + (task.attempts ?? 1), 0),
+        changesRequested: reviewTasks.reduce((n, task) => n + (task.changesCount ?? (task.verdict?.state === "changes" ? 1 : 0)), 0)
+      },
+      usage: { root: usage(native), workers: workerUsage(tasks) },
+      checks: [...catalog.keys()]
+    };
+  }
+  async function status(id, joining) {
+    const [native, config] = await Promise.all([rootSession(id), prefs()]);
+    let root = (await state())[id];
+    if (root?.tasks.some(active)) {
+      if (joining) for (const task of root.tasks.filter(reserved)) joining.add(task.id);
+      await runner.reconcile(root.tasks);
+      root = (await state())[id];
+    }
+    return snapshot2(root, config, native, joining);
+  }
+  const verifier = createVerifier({
+    ctx,
+    rt,
+    state,
+    prefs,
+    session,
+    models,
+    rootSession,
+    assertLead,
+    catalog,
+    project,
+    vector,
+    runner,
+    statusFn: status,
+    leadContextHint
+  });
+  const batcher = createBatcher({
+    state,
+    prefs,
+    rootSession,
+    assertLead,
+    catalog,
+    project,
+    runner,
+    verifier,
+    yielder,
+    statusFn: status,
+    maybeCompactLead,
+    leadContextHint
+  });
+  async function preferences() {
+    const [config, inventory] = await Promise.all([prefs(), models()]);
+    return {
+      ...config,
+      directory: ctx.location.directory,
+      models: inventory.filter((model) => model.enabled && model.capabilities.tools).map((model) => ({
+        route: `${model.providerID}/${model.id}`,
+        name: model.name,
+        variants: model.variants.map((variant) => variant.id)
+      }))
+    };
+  }
+  async function save(input) {
+    const config = settings(input);
+    routes(config, await models());
+    return rt.serial(async () => {
+      const current = await prefs();
+      if (current.revision !== input.revision) throw new PairError("Settings changed elsewhere. Reload before saving.");
+      const next = { ...config, revision: current.revision + 1 };
+      await ctx.storage.set(prefsKey, next);
+      return next;
+    });
+  }
+  async function setEnabled(id, enabled) {
+    if (rt.toggling.has(id)) throw new PairError("Pair Mode is already switching.");
+    rt.toggling.add(id);
+    try {
+      await runner.reconcile((await state())[id]?.tasks ?? []);
+      const [native, config, ledger] = await Promise.all([rootSession(id), prefs(), state()]);
+      const root = ledger[id] ?? { enabled: false, tasks: [] };
+      if (root.enabled === enabled) return snapshot2(root, config, native);
+      if (busy(native)) throw new PairError("Wait until the root session is idle before changing Pair Mode.");
+      if (enabled && root.tasks.some(reserved)) throw new PairError("Wait for previous Pair workers before re-enabling.");
+      const commit = (patch) => rt.serial(async () => {
+        const latest = await state();
+        latest[id] = { ...latest[id] ?? root, ...patch };
+        await ctx.storage.set(ledgerKey, latest);
+        return snapshot2(latest[id], config, native);
+      });
+      if (enabled) {
+        const pinned = routes(config, await models());
+        const previous = native.model ?? data(await ctx.model.default());
+        if (!previous) throw new PairError("Select a working session model before enabling Pair Mode.");
+        const { providerID, id: modelID, variant } = previous;
+        const previousModel = { providerID, id: modelID, ...variant && variant !== "default" ? { variant } : {} };
+        await ctx.session.switchModel({ sessionID: id, model: pinned.lead });
+        try {
+          return await commit({ enabled: true, pinned, previousModel });
+        } catch (error) {
+          await ctx.session.switchModel({ sessionID: id, model: previousModel });
+          throw error;
+        }
+      } else {
+        if (sameRoute(native.model, root.pinned.lead) && !sameRoute(native.model, root.previousModel)) {
+          const inventory = await models();
+          const previous = inventory.find((model) => model.providerID === root.previousModel.providerID && model.id === root.previousModel.id && model.enabled);
+          if (previous && (!root.previousModel.variant || previous.variants.some((variant) => variant.id === root.previousModel.variant))) {
+            await ctx.session.switchModel({ sessionID: id, model: root.previousModel });
+          }
+        }
+        return await commit({ enabled: false });
+      }
+    } finally {
+      rt.toggling.delete(id);
+    }
+  }
+  async function run(input, tool, { onSettled } = {}) {
+    const startSeq = yielder.currentUserSeq(tool.sessionID);
+    const { id, replay } = await runner.launch(input, tool, false);
+    const target = { task_id: id };
+    const bgController = new AbortController();
+    const bgTool = { ...tool, signal: bgController.signal };
+    const work = (async () => {
+      let receipt;
+      if (replay) {
+        await runner.wait(tool.sessionID, bgController.signal, id, status);
+        receipt = await verifier.result(tool.sessionID, target, bgTool);
+      } else {
+        receipt = await verifier.finish(target, bgTool);
+      }
+      return onSettled ? onSettled(receipt) : receipt;
+    })();
+    return yielder.awaitOrYield(
+      tool.sessionID,
+      tool.signal,
+      bgController,
+      work,
+      async () => {
+        const { pending, ready, slots } = await status(tool.sessionID);
+        return {
+          yieldedForUser: true,
+          task_id: id,
+          pending,
+          ready,
+          slots,
+          note: "User sent a message while the worker continues in the background (not stopped). Answer the user now; Pair will wake you automatically when the worker finishes."
+        };
+      },
+      async (receipt, error) => {
+        if (error) {
+          await yielder.notifyBackground(tool.sessionID, `Background pair_run failed (${id})`, { task_id: id, error: error.message });
+        } else {
+          await yielder.notifyBackground(tool.sessionID, `Background pair_run finished (${receipt.key ?? id}: ${receipt.status})`, receipt);
+        }
+      },
+      startSeq
+    );
+  }
+  async function quick(input, tool) {
+    return run({ ...input, files: [input.file], _quick: true }, tool, {
+      async onSettled(receipt) {
+        const delta = receipt.changes;
+        const file = delta?.files?.[0];
+        const required = project?.quickAccept?.[input.file];
+        if (input.auto_accept === true && typeof required === "string" && required !== "python-syntax" && receipt.status === "review" && receipt.verification === "verified" && receipt.attempts === 1 && !receipt.blocker && !receipt.peer && receipt.checks.includes(required) && file?.file === input.file && !file.created && !file.deleted && !file.unavailable && file.added + file.removed <= 12 && !delta.truncated && !delta.diff.includes("/dev/null")) {
+          await verifier.accept(tool.sessionID, tool.agent, {
+            task_id: receipt.id,
+            revision: receipt.revision,
+            evidence: `Automatic quick acceptance: ${input.file}, +${file.added} -${file.removed}; passed ${receipt.checks.join(", ")}.`
+          }, true);
+          receipt.status = "accepted";
+          receipt.automatic = true;
+        }
+        return receipt;
+      }
+    });
+  }
+  async function join2(input, tool) {
+    const startSeq = yielder.currentUserSeq(tool.sessionID);
+    const root = (await state())[tool.sessionID];
+    if (!root?.enabled) return runner.wait(tool.sessionID, tool.signal, input.task_id, status);
+    const jobs = input.task_id ? [verifier.find(root, input)] : root.tasks.filter((task) => !task.reviewOf && (active(task) || task.startedAt && !task.delivered && task.status !== "accepted"));
+    if (jobs.some((task) => task.reviewOf)) throw new PairError("Join the implementation task, not its reviewer.");
+    if (!jobs.length) {
+      const { pending, ready, slots } = await status(tool.sessionID);
+      return { pending, ready, slots, tasks: [] };
+    }
+    const bgController = new AbortController();
+    const bgTool = { ...tool, signal: bgController.signal };
+    const work = (async () => {
+      let targets = jobs;
+      if (input.any === true && !input.task_id && jobs.length > 1) {
+        targets = await runner.waitAny(tool.sessionID, bgController.signal, jobs.map((job) => job.id), status);
+      }
+      const tasks = await Promise.all(targets.map((job) => verifier.finish({ task_id: job.id }, bgTool)));
+      const { pending, ready, slots } = await status(tool.sessionID);
+      return { pending, ready, slots, tasks };
+    })();
+    return yielder.awaitOrYield(
+      tool.sessionID,
+      tool.signal,
+      bgController,
+      work,
+      async () => {
+        const { pending, ready, slots } = await status(tool.sessionID);
+        return {
+          yieldedForUser: true,
+          pending,
+          ready,
+          slots,
+          running: jobs.map((job) => job.key),
+          note: "User sent a message while workers continue in the background (not stopped). Answer the user now; Pair will wake you automatically when they finish."
+        };
+      },
+      async (summaryRes, error) => {
+        if (error) {
+          await yielder.notifyBackground(tool.sessionID, "Background pair_wait failed", { error: error.message });
+        } else {
+          await yielder.notifyBackground(tool.sessionID, `Background Pair workers finished (${summaryRes.tasks.length} task(s))`, summaryRes);
+        }
+      },
+      startSeq
+    );
+  }
+  async function outline(input, tool) {
+    const root = await rootSession(tool.sessionID);
+    assertLead((await state())[tool.sessionID], root, tool.agent);
+    const paths = fileScope(root.location.directory, input.files);
+    await runner.allowRead(tool, paths);
+    const files = await Promise.all(input.files.map(async (file) => {
+      const map = await symbolMap(root.location.directory, [file], { minimum: 0, query: input.query?.trim() });
+      return map || `${file}: no index available; use read or grep.`;
+    }));
+    return files.join("\n\n");
   }
   async function compact(id) {
     const { enabled, lead, worker, reviewer, defaultReview, pending, ready, slots, checks, settingsChanged } = await status(id);
@@ -2405,72 +2935,8 @@ Shared interfaces: ${interfaces}` } : {}
       checks,
       settingsChanged,
       failed: outstanding.filter((task) => ["failed", "interrupted"].includes(task.status)).length,
-      tasks: [...outstanding.filter(reserved), ...outstanding.filter((task) => !reserved(task)).slice(-10)].map(({ id: id2, key, status: status2, blocker, peer }) => ({ id: id2, key, status: status2, blocker, peer: peer?.state }))
+      tasks: [...outstanding.filter(reserved), ...outstanding.filter((task) => !reserved(task)).slice(-10)].map(({ id: taskId, key, status: taskStatus, blocker, peer }) => ({ id: taskId, key, status: taskStatus, blocker, peer: peer?.state }))
     };
-  }
-  async function acceptOne(id, agent, input, automatic = false, tool = null) {
-    const evidence = brief(input.evidence, "Actual review and verification results");
-    if (evidence.length < 12) throw new PairError("Describe the inspected change and actual check results.");
-    if (input.verify === true) {
-      if (!tool) throw new PairError("Verification requires an active tool context.");
-      const fresh = await verify({ task_id: input.task_id }, tool);
-      input = { ...input, revision: fresh.revision };
-    } else if (typeof input.revision !== "string" || !input.revision) {
-      throw new PairError("Supply the reviewed revision from the receipt, or set verify=true after a direct Lead tweak.");
-    }
-    const [native, before] = await Promise.all([rootSession(id), state()]);
-    const target = find(before[id], input);
-    await reconcile(allTasks(before).filter((task) => active(task) && (task.id === target.id || conflicts(task, target))));
-    const candidate = reviewable(await state(), id, input, native, agent);
-    const observed = (await revisions(candidate)).combined;
-    return serial(async () => {
-      const ledger = await state();
-      const task = reviewable(ledger, id, input, native, agent);
-      if (task.blocker) throw new PairError("Resolve the reported blocker with a narrowed fix or a new task.");
-      if (task.attempts !== candidate.attempts || task.revision !== observed || input.revision !== observed || task.verification?.state === "stale") throw new PairError("Stale revision. Run pair_verify (or pair_accept with verify=true) and review the current changes.");
-      if (task.checks?.length && (task.verification?.state !== "verified" || !sameChecks(task))) {
-        throw new PairError("Configured checks must pass for this revision before acceptance.");
-      }
-      if (task.needsReview && task.peer?.state !== "pass") throw new PairError("Independent review must pass for this revision.");
-      task.status = "accepted";
-      task.acceptedAt = Date.now();
-      task.automatic = automatic;
-      task.evidence = evidence;
-      await ctx.storage.set(ledgerKey, ledger);
-      forget(task.id);
-      checkOutputs.delete(task.id);
-      return summary(task);
-    });
-  }
-  async function accept(id, agent, input, automatic = false, tool = null) {
-    if (Array.isArray(input.tasks)) {
-      if (!input.tasks.length || input.tasks.length > 16) throw new PairError("Batch pair_accept takes between 1 and 16 tasks.");
-      const accepted = [];
-      for (const item of input.tasks) {
-        const merged = { ...item, evidence: item.evidence ?? input.evidence, verify: item.verify ?? input.verify };
-        accepted.push(await acceptOne(id, agent, merged, automatic, tool));
-      }
-      const contextHint2 = automatic ? void 0 : await leadContextHint(id);
-      return { accepted, ...contextHint2 ? { contextHint: contextHint2 } : {} };
-    }
-    const resultSummary = await acceptOne(id, agent, input, automatic, tool);
-    const contextHint = automatic ? void 0 : await leadContextHint(id);
-    return contextHint ? { ...resultSummary, contextHint } : resultSummary;
-  }
-  async function fallbackApplied(id, taskID, attempts) {
-    await serial(async () => {
-      const ledger = await state();
-      const task = ledger[id]?.tasks.find((item) => item.id === taskID);
-      if (!task || task.attempts !== attempts || !["review", "failed", "interrupted"].includes(task.status)) return;
-      task.status = "review";
-      delete task.revision;
-      delete task.outputRevision;
-      delete task.blocker;
-      delete task.peer;
-      delete task.reviewID;
-      task.verification = { state: "stale" };
-      await ctx.storage.set(ledgerKey, ledger);
-    });
   }
   async function promptSnapshot(sessionID) {
     const [config, ledger, projectContext] = await Promise.all([prefs(), state(), readProjectContext(ctx.location.directory)]);
@@ -2492,6 +2958,7 @@ Shared interfaces: ${interfaces}` } : {}
       }
     };
   }
+  const wait = (id, signal, taskID) => runner.wait(id, signal, taskID, status);
   return {
     state,
     prefs,
@@ -2499,74 +2966,33 @@ Shared interfaces: ${interfaces}` } : {}
     save,
     status,
     setEnabled,
-    launch,
+    launch: runner.launch,
     wait,
-    accept,
-    fallbackApplied,
+    accept: verifier.accept,
     rootSession,
     assertLead,
     run,
     quick,
     join: join2,
     compact,
-    result,
-    verify,
-    finish,
-    verdict,
-    cancelled,
-    block,
-    batch,
-    userQueued,
+    result: verifier.result,
+    verify: verifier.verify,
+    finish: verifier.finish,
+    verdict: verifier.verdict,
+    cancelled: runner.cancelled,
+    block: runner.block,
+    batch: batcher.batch,
+    userQueued: yielder.userQueued,
     maybeCompactLead,
     outline,
-    dispose,
+    dispose: yielder.dispose,
     prompts: promptSnapshot,
     checkNames: [...catalog.keys()]
   };
 }
 
-// rpc.js
-import { Rpc } from "@opencode/plugin/rpc";
-var object = (properties, required = Object.keys(properties)) => ({
-  type: "object",
-  properties,
-  required,
-  additionalProperties: false
-});
-var string = { type: "string" };
-var integer = { type: "integer" };
-var boolean = { type: "boolean" };
-var output = { type: "object" };
-var errors = { rejected: object({ message: string }) };
-var Pair = Rpc.define({
-  id: "pair-mode",
-  methods: {
-    status: { input: object({ sessionID: string }), output, errors },
-    setEnabled: { input: object({ sessionID: string, enabled: boolean }), output, errors },
-    settings: { input: object({}), output, errors },
-    prompts: { input: object({ sessionID: string }, []), output, errors },
-    save: {
-      input: object({
-        revision: integer,
-        defaultReview: { type: "string", enum: ["lead", "auto", "independent"] },
-        lead: string,
-        worker: string,
-        reviewer: string,
-        leadNote: string,
-        workerNote: string,
-        maxParallel: integer,
-        maxAttempts: integer,
-        maxFixes: integer
-      }, ["revision", "lead", "worker", "leadNote", "workerNote", "maxParallel", "maxAttempts", "maxFixes"]),
-      output,
-      errors
-    }
-  },
-  events: {}
-});
-
 // shaping.js
-import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
 var MAX_SESSIONS = 64;
 var MAX_READS_PER_SESSION = 128;
 function resultText(result) {
@@ -2583,15 +3009,18 @@ function replaceResultText(result, text) {
   if (Array.isArray(result.content)) return { ...result, content: [{ ...result.content[0], type: "text", text }] };
   return result;
 }
-function capShellOutput(result, maxChars = 4500, head = 1200, tail = 2500) {
+function capShellOutput(result, maxChars = 4500, head = 1200, tail = 2500, { hint } = {}) {
   const text = resultText(result);
   if (text === null || text.length <= maxChars) return result;
   const omitted = text.length - head - tail;
+  const advice = hint ?? "narrow your command if more is needed";
+  const diag = diagnostics(text.slice(head, -tail));
   const trimmed = `${text.slice(0, head)}
 
-... [Pair truncated ${omitted} chars of shell output; narrow your command if more is needed] ...
-${diagnostics(text.slice(head, -tail))}
-${text.slice(-tail)}`;
+... [Pair truncated ${omitted} chars of shell output; ${advice}] ...
+${diag ? `${diag}
+` : ""}${text.slice(-tail)}`;
+  if (trimmed.length >= text.length) return result;
   return replaceResultText(result, trimmed);
 }
 function diagnostics(middle) {
@@ -2635,7 +3064,7 @@ function leadPreview(tool, input, text, metadata) {
       if (count) body = `[${count} passing test lines omitted]
 ${reduced}`;
     }
-    if (body.length > 4500) body = capShellOutput({ content: body }).content;
+    if (body.length > 4500) body = capShellOutput({ content: body }, 4500, 1200, 2500, { hint: "expand with pair_output" }).content;
     if (body !== text) return `${Number.isInteger(exit) ? `Exit code: ${exit}
 ` : ""}${body}`;
   }
@@ -2663,7 +3092,7 @@ function outputCache({ capacity = 4e6, entries = 96 } = {}) {
       const preview = leadPreview(tool, input, text, result.metadata);
       if (!preview || preview.length + 350 >= text.length) return result;
       while (saved.size >= entries || size + text.length > capacity) remove(saved.keys().next().value);
-      const id = randomUUID2();
+      const id = randomUUID3();
       saved.set(id, { sessionID, text });
       size += text.length;
       const note = result.metadata?.truncated ? " OpenCode also truncated the original." : "";
@@ -2693,7 +3122,7 @@ function dedupeReadResult(cache, sessionID, input, result, minChars = 2e3) {
   if (!key) return result;
   const text = resultText(result);
   if (text === null || text.length < minChars) return result;
-  const hash = createHash2("sha256").update(text).digest("hex");
+  const hash = createHash3("sha256").update(text).digest("hex");
   let sessionMap = cache.get(sessionID);
   if (!sessionMap) {
     if (cache.size >= MAX_SESSIONS) cache.delete(cache.keys().next().value);
@@ -2703,511 +3132,506 @@ function dedupeReadResult(cache, sessionID, input, result, minChars = 2e3) {
   if (sessionMap.get(key) === hash) {
     return replaceResultText(result, `[Pair] Unchanged since earlier read in this session (${text.length} chars omitted; refer to prior read output).`);
   }
-  if (sessionMap.size >= MAX_READS_PER_SESSION) sessionMap.delete(sessionMap.keys().next().value);
+  if (!sessionMap.has(key) && sessionMap.size >= MAX_READS_PER_SESSION) sessionMap.delete(sessionMap.keys().next().value);
   sessionMap.set(key, hash);
   return result;
 }
 
-// plugin.js
-var pairTools = /* @__PURE__ */ new Set(["pair_outline", "pair_output", "pair_run", "pair_batch", "pair_quick_fix", "pair_delegate", "pair_fix", "pair_wait", "pair_status", "pair_accept", "pair_smart_fix", "pair_result", "pair_verify"]);
+// setup.js
+var object2 = (properties, required = Object.keys(properties)) => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false
+});
+var string2 = { type: "string" };
+var pairTools = /* @__PURE__ */ new Set([
+  "pair_outline",
+  "pair_output",
+  "pair_run",
+  "pair_batch",
+  "pair_quick_fix",
+  "pair_delegate",
+  "pair_fix",
+  "pair_wait",
+  "pair_status",
+  "pair_accept",
+  "pair_result",
+  "pair_verify"
+]);
 var delegation = /* @__PURE__ */ new Set(["subagent", "task", "workflow"]);
 var managed = (agent) => agent === workerAgent || agent === reviewerAgent;
 var json = (value) => ({ content: typeof value === "string" ? value : JSON.stringify(value) });
-var deny = (message) => {
-  throw new ToolError({ message });
-};
-function registerTool(editor, name, description, input, run) {
-  editor.add({
-    name,
-    description,
-    input,
-    options: { codemode: false },
-    async execute(args, tool) {
-      try {
-        return json(await run(args, tool));
-      } catch (error) {
-        if (error instanceof PairError) deny(error.message);
-        throw error;
+async function setupPlugin(ctx, { ToolError: ToolError2, Pair: Pair2 }) {
+  const deny = (message) => {
+    throw new ToolError2({ message });
+  };
+  const registerTool = (editor, name, description, input, run) => {
+    editor.add({
+      name,
+      description,
+      input,
+      options: { codemode: false },
+      async execute(args, tool) {
+        try {
+          return json(await run(args, tool));
+        } catch (error) {
+          if (error instanceof PairError) deny(error.message);
+          throw error;
+        }
       }
-    }
-  });
-}
-var plugin_default = Plugin.define({
-  id: "pair-mode",
-  async setup(ctx) {
-    const pair = coordinator(ctx);
-    const grants = /* @__PURE__ */ new Map();
-    const fallbacks = /* @__PURE__ */ new Map();
-    const reviewCalls = /* @__PURE__ */ new Map();
-    const seenReads = /* @__PURE__ */ new Map();
-    const outputs = outputCache();
-    const setEnabled = async (id, enabled) => {
-      const view = await pair.setEnabled(id, enabled);
-      if (!view.enabled) {
-        outputs.clear(id);
-        seenReads.delete(id);
-      }
-      return view;
-    };
-    await ctx.agent.transform((editor) => {
-      editor.update(reviewerAgent, (agent) => {
-        agent.mode = "subagent";
-        agent.hidden = true;
-        agent.description = "Pair Mode's independent read-only reviewer.";
-        agent.permissions = [...agent.permissions, ...["shell", "edit", "execute", "subagent", "external_directory"].map((action) => ({
-          action,
-          resource: "*",
-          effect: "deny"
-        }))];
-      });
-      editor.update(workerAgent, (agent) => {
-        agent.mode = "subagent";
-        agent.hidden = true;
-        agent.description = "Pair Mode's worker with scoped file edits and foreground checks.";
-        agent.permissions = [...agent.permissions, ...["execute", "subagent", "external_directory"].map((action) => ({
-          action,
-          resource: "*",
-          effect: "deny"
-        }))];
-      });
     });
-    await ctx.session.hook("context", async (event) => {
-      const ledger = await pair.state();
-      const root = ledger[event.sessionID];
-      const task = workerFor(ledger, event.sessionID);
-      if (task || managed(event.agent)) {
-        const expectedAgent = task?.reviewOf ? reviewerAgent : workerAgent;
-        if (!task || !active(task) || event.agent !== expectedAgent || !sameRoute(event.model, task.route)) {
-          throw new PairError("Pair worker is inactive or its agent/model does not match the assigned route.");
-        }
-        const allowed = task.reviewOf ? reviewerTools : workerTools;
-        for (const name of Object.keys(event.tools)) {
-          if (!allowed.has(name)) delete event.tools[name];
-        }
-        event.system.push({
-          type: "text",
-          text: task.reviewOf ? reviewerPromptText(task.projectContext) : workerPrompt(task.note, task.projectContext)
-        });
-        return;
+  };
+  const pair = coordinator(ctx);
+  const reviewCalls = /* @__PURE__ */ new Map();
+  const seenReads = /* @__PURE__ */ new Map();
+  const outputs = outputCache();
+  const setEnabled = async (id, enabled) => {
+    const view = await pair.setEnabled(id, enabled);
+    if (!view.enabled) {
+      outputs.clear(id);
+      seenReads.delete(id);
+    }
+    return view;
+  };
+  await ctx.agent.transform((editor) => {
+    editor.update(reviewerAgent, (agent) => {
+      agent.mode = "subagent";
+      agent.hidden = true;
+      agent.description = "Pair Mode's independent read-only reviewer.";
+      agent.permissions = [...agent.permissions, ...["shell", "edit", "execute", "subagent", "external_directory"].map((action) => ({
+        action,
+        resource: "*",
+        effect: "deny"
+      }))];
+    });
+    editor.update(workerAgent, (agent) => {
+      agent.mode = "subagent";
+      agent.hidden = true;
+      agent.description = "Pair Mode's worker with scoped file edits and foreground checks.";
+      agent.permissions = [...agent.permissions, ...["execute", "subagent", "external_directory"].map((action) => ({
+        action,
+        resource: "*",
+        effect: "deny"
+      }))];
+    });
+  });
+  await ctx.session.hook("context", async (event) => {
+    const ledger = await pair.state();
+    const root = ledger[event.sessionID];
+    const task = workerFor(ledger, event.sessionID);
+    if (task || managed(event.agent)) {
+      const expectedAgent = task?.reviewOf ? reviewerAgent : workerAgent;
+      if (!task || !active(task) || event.agent !== expectedAgent || !sameRoute(event.model, task.route)) {
+        throw new PairError("Pair worker is inactive or its agent/model does not match the assigned route.");
       }
-      delete event.tools.pair_block;
-      delete event.tools.pair_verdict;
-      const pending = root?.tasks.some(active) ?? false;
-      if (!root?.enabled && !pending) {
-        for (const name of pairTools) delete event.tools[name];
-        return;
-      }
-      for (const name of delegation) delete event.tools[name];
-      if (event.agent === "plan") {
-        for (const name of pairTools) delete event.tools[name];
-        return;
-      }
-      for (const name of mutations) {
-        if (!root.enabled || !["edit", "patch", "write"].includes(name)) delete event.tools[name];
-      }
-      if (root.enabled && !sameRoute(event.model, root.pinned.lead)) {
-        throw new PairError(`The resolved Lead route (${event.model.providerID}/${event.model.id}${event.model.variant ? `#${event.model.variant}` : ""}) differs from the pinned route. Restore it or turn Pair Mode off.`);
-      }
-      if (!root.enabled) {
-        for (const name of pairTools) {
-          if (name !== "pair_status" && name !== "pair_wait") delete event.tools[name];
-        }
+      const allowed = task.reviewOf ? reviewerTools : workerTools;
+      for (const name of Object.keys(event.tools)) {
+        if (!allowed.has(name)) delete event.tools[name];
       }
       event.system.push({
         type: "text",
-        // Keep the Lead system prompt static across turns so prompt KV-cache hits survive
-        // worker launches, joins, and limit changes.
-        text: root.enabled ? leadPrompt(root.pinned.leadNote, pair.checkNames, root.pinned.defaultReview ?? "lead") : "Pair Mode is off. Existing workers may finish; do not delegate or edit their files. Report the outstanding work."
+        text: task.reviewOf ? reviewerPromptText(task.projectContext) : workerPrompt(task.note, task.projectContext)
       });
+      return;
+    }
+    delete event.tools.pair_block;
+    delete event.tools.pair_verdict;
+    const pending = root?.tasks.some(active) ?? false;
+    if (!root?.enabled && !pending) {
+      for (const name of pairTools) delete event.tools[name];
+      return;
+    }
+    for (const name of delegation) delete event.tools[name];
+    if (event.agent === "plan") {
+      for (const name of pairTools) delete event.tools[name];
+      return;
+    }
+    for (const name of mutations) {
+      if (!root.enabled || !["edit", "patch", "write"].includes(name)) delete event.tools[name];
+    }
+    if (root.enabled && !sameRoute(event.model, root.pinned.lead)) {
+      throw new PairError(`The resolved Lead route (${event.model.providerID}/${event.model.id}${event.model.variant ? `#${event.model.variant}` : ""}) differs from the pinned route. Restore it or turn Pair Mode off.`);
+    }
+    if (!root.enabled) {
+      for (const name of pairTools) {
+        if (name !== "pair_status" && name !== "pair_wait") delete event.tools[name];
+      }
+    }
+    event.system.push({
+      type: "text",
+      // Keep the Lead system prompt static across turns so prompt KV-cache hits survive
+      // worker launches, joins, and limit changes.
+      text: root.enabled ? leadPrompt(root.pinned.leadNote, pair.checkNames, root.pinned.defaultReview ?? "lead") : "Pair Mode is off. Existing workers may finish; do not delegate or edit their files. Report the outstanding work."
     });
-    await ctx.tool.hook("execute.before", async (event) => {
-      const ledger = await pair.state();
-      const task = workerFor(ledger, event.sessionID);
-      if (task?.reviewOf || event.agent === reviewerAgent) {
-        if (!task?.reviewOf || !active(task) || event.agent !== reviewerAgent || !reviewerTools.has(event.tool)) {
-          deny("Reviewers can only inspect files and submit a verdict.");
-        }
-        const budgetKey = `${task.id}:${task.attempts ?? 1}`;
-        if (event.tool === "pair_verdict") {
-          reviewCalls.delete(budgetKey);
-          return;
-        }
-        if (reviewerInspectTools.has(event.tool)) {
-          if (isThirdPartyPath(task.directory, event.input)) {
-            deny("Third-party directories (.venv, node_modules, site-packages) are outside reviewer scope. Inspect project files and tests; note unverified external bindings as a limitation.");
-          }
-          const limit = (task.attempts ?? 1) > 1 ? reviewLimits.followup : reviewLimits.initial;
-          const count = reviewCalls.get(budgetKey) ?? 0;
-          if (count >= limit) {
-            deny(`Reviewer inspection budget (${limit} calls) reached. Submit pair_verdict now with your findings and any unverified limitations.`);
-          }
-          if (reviewCalls.size >= 64) reviewCalls.delete(reviewCalls.keys().next().value);
-          reviewCalls.set(budgetKey, count + 1);
-        }
+  });
+  await ctx.tool.hook("execute.before", async (event) => {
+    const ledger = await pair.state();
+    const task = workerFor(ledger, event.sessionID);
+    if (task?.reviewOf || event.agent === reviewerAgent) {
+      if (!task?.reviewOf || !active(task) || event.agent !== reviewerAgent || !reviewerTools.has(event.tool)) {
+        deny("Reviewers can only inspect files and submit a verdict.");
+      }
+      const budgetKey = `${task.id}:${task.attempts ?? 1}`;
+      if (event.tool === "pair_verdict") {
+        reviewCalls.delete(budgetKey);
         return;
       }
-      if (task || event.agent === workerAgent) {
-        if (!task || !active(task) || event.agent !== workerAgent || !workerTools.has(event.tool)) {
-          deny("Pair workers can only use file tools and foreground shell on an active task.");
+      if (reviewerInspectTools.has(event.tool)) {
+        if (isThirdPartyPath(task.directory, event.input, event.tool)) {
+          deny("Third-party directories (.venv, node_modules, site-packages) are outside reviewer scope. Inspect project files and tests; note unverified external bindings as a limitation.");
         }
-        if (event.tool === "shell" && event.input?.background === true) {
-          deny("Run Worker shell commands in the foreground so they finish before the task is handed back.");
+        const limit = (task.attempts ?? 1) > 1 ? reviewLimits.followup : reviewLimits.initial;
+        const count = reviewCalls.get(budgetKey) ?? 0;
+        if (count >= limit) {
+          deny(`Reviewer inspection budget (${limit} calls) reached. Submit pair_verdict now with your findings and any unverified limitations.`);
         }
-        if (!mutations.has(event.tool)) return;
-        if (task.blocker) deny("Report the blocker to the Lead before continuing.");
-        const files2 = event.tool === "patch" ? workerPatchFiles(event.input) : [editInput(event.input).file];
-        if (!files2.length) deny("Worker patches can only add or update assigned files.");
-        try {
-          const native2 = data(await ctx.session.get({ sessionID: event.sessionID }));
-          if (files2.every((path) => task.paths.includes(fileKey(native2.location.directory, path)))) return;
-        } catch {
-        }
-        deny("The file is outside this Pair worker's write scope.");
+        boundedSet(reviewCalls, budgetKey, count + 1, 64);
       }
-      const root = ledger[event.sessionID];
-      const pending = root?.tasks.some(active);
-      if (!root?.enabled && !pending) return;
-      if (delegation.has(event.tool)) deny("Use Pair Mode delegation, or turn off Pair and wait for its workers.");
-      if (!mutations.has(event.tool) || event.agent === "plan") return;
-      if (!root.enabled) deny("Wait for previous Pair workers before editing.");
-      const targets = leadFiles(event.tool, event.input);
-      if (!targets.length) deny("Use a native edit, write or patch with explicit target paths.");
-      const native = await pair.rootSession(event.sessionID);
-      const latest = await pair.state();
-      const record = latest[event.sessionID];
-      pair.assertLead(record, native, event.agent);
-      let files;
+      return;
+    }
+    if (task || event.agent === workerAgent) {
+      if (!task || !active(task) || event.agent !== workerAgent || !workerTools.has(event.tool)) {
+        deny("Pair workers can only use file tools and foreground shell on an active task.");
+      }
+      if (task.blocker && (mutations.has(event.tool) || event.tool === "shell")) {
+        deny("Report the blocker to the Lead before continuing.");
+      }
+      if (event.tool === "shell" && event.input?.background === true) {
+        deny("Run Worker shell commands in the foreground so they finish before the task is handed back.");
+      }
+      if (!mutations.has(event.tool)) return;
+      const files2 = event.tool === "patch" ? workerPatchFiles(event.input) : [editInput(event.input).file];
+      if (!files2.length) deny("Worker patches can only add or update assigned files.");
       try {
-        files = targets.map((path) => fileKey(native.location.directory, path));
+        const native2 = data(await ctx.session.get({ sessionID: event.sessionID }));
+        if (files2.every((path) => task.paths.includes(fileKey(native2.location.directory, path)))) return;
       } catch {
-        deny("Every Lead target must be inside the current workspace.");
       }
-      if (files.some((file) => claimed(latest, file))) deny("Wait for the Pair worker that owns this file.");
-      const grant = grants.get(event.sessionID);
-      if (grant && files.length === 1 && grant.file === files[0] && grant.agent === event.agent && (event.tool === "edit" || event.tool === "patch")) {
-        const owner = record.tasks.find((item) => item.id === grant.taskID);
-        const input = event.tool === "patch" ? leadPatchInput(event.input) : editInput(event.input);
-        const equivalent = (a, b) => a.replaceAll("\r\n", "\n") === b.replaceAll("\r\n", "\n");
-        if (owner?.attempts === grant.attempts && owner.status !== "accepted" && exactReplacement(input) && equivalent(grant.before, input.before) && equivalent(grant.after, input.after)) {
-          grants.delete(event.sessionID);
-          fallbacks.set(event.id, grant);
-          return;
-        }
-      }
-      const contextDoc = (() => {
-        try {
-          return fileKey(native.location.directory, projectContextRelPath);
-        } catch {
-          return null;
-        }
-      })();
-      if (contextDoc && files.every((file) => file === contextDoc)) return;
-    });
-    await ctx.tool.hook("execute.after", async (event) => {
-      const grant = fallbacks.get(event.id);
-      if (grant) {
-        fallbacks.delete(event.id);
-        if (event.status === "completed") await pair.fallbackApplied(event.sessionID, grant.taskID, grant.attempts);
-      }
-      if (event.status !== "completed" || !event.result) return;
-      if (event.tool === "pair_batch" || event.tool === "pair_accept") {
-        let report;
-        try {
-          report = JSON.parse(resultText(event.result));
-        } catch {
-          return;
-        }
-        if (report?.contextHint && (event.tool === "pair_accept" || report.ok === true)) {
-          await pair.maybeCompactLead(event.sessionID);
-        }
+      deny("The file is outside this Pair worker's write scope.");
+    }
+    const root = ledger[event.sessionID];
+    const pending = root?.tasks.some(active);
+    if (!root?.enabled && !pending) return;
+    if (delegation.has(event.tool)) deny("Use Pair Mode delegation, or turn off Pair and wait for its workers.");
+    if (!mutations.has(event.tool) || event.agent === "plan") return;
+    if (!root.enabled) deny("Wait for previous Pair workers before editing.");
+    const targets = leadFiles(event.tool, event.input);
+    if (!targets.length) deny("Use a native edit, write or patch with explicit target paths.");
+    let native, latest;
+    try {
+      native = await pair.rootSession(event.sessionID);
+      latest = await pair.state();
+      pair.assertLead(latest[event.sessionID], native, event.agent);
+    } catch (error) {
+      if (error instanceof PairError) deny(error.message);
+      throw error;
+    }
+    let files;
+    try {
+      files = targets.map((path) => fileKey(native.location.directory, path));
+    } catch {
+      deny("Every Lead target must be inside the current workspace.");
+    }
+    if (files.some((file) => claimed(latest, file))) deny("Wait for the Pair worker that owns this file.");
+  });
+  await ctx.tool.hook("execute.after", async (event) => {
+    if (event.status !== "completed" || !event.result) return;
+    if (event.tool === "pair_batch" || event.tool === "pair_accept") {
+      let report;
+      try {
+        report = JSON.parse(resultText(event.result));
+      } catch {
         return;
       }
-      if (event.agent === workerAgent) {
-        if (event.tool === "shell") event.result = capShellOutput(event.result);
-        else if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result);
-        return;
+      if (report?.contextHint && (event.tool === "pair_accept" || report.ok === true)) {
+        await pair.maybeCompactLead(event.sessionID);
       }
-      if (event.agent === reviewerAgent) {
-        if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result);
-        return;
-      }
-      if (event.agent === "plan" || event.codemode || !["read", "shell", "grep", "glob"].includes(event.tool)) return;
-      const ledger = await pair.state();
-      if (!ledger[event.sessionID]?.enabled) return;
-      const preview = outputs.compact(event);
-      if (preview !== event.result) event.result = preview;
-      else if (event.tool === "read" && event.input?.offset == null && event.input?.limit == null) {
-        event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result);
-      }
-    });
-    await ctx.permission.hook("evaluate", async (event) => {
-      if (event.action !== "edit") return;
-      const ledger = await pair.state();
-      const task = workerFor(ledger, event.sessionID);
-      if (!task && !managed(event.agent)) {
-        if (!ledger[event.sessionID]?.enabled || event.agent === "plan") return;
-        try {
-          if (event.resources.length && event.resources.every((path) => !claimed(ledger, fileKey(ctx.location.directory, path)))) return;
-        } catch {
-        }
+      return;
+    }
+    if (event.agent === workerAgent) {
+      if (event.tool === "shell") event.result = capShellOutput(event.result);
+      else if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result);
+      return;
+    }
+    if (event.agent === reviewerAgent) {
+      if (event.tool === "read") event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result);
+      return;
+    }
+    if (event.agent === "plan" || event.codemode || !["read", "shell", "grep", "glob"].includes(event.tool)) return;
+    const ledger = await pair.state();
+    if (!ledger[event.sessionID]?.enabled) return;
+    const preview = outputs.compact(event);
+    if (preview !== event.result) event.result = preview;
+    else if (event.tool === "read" && event.input?.offset == null && event.input?.limit == null) {
+      event.result = dedupeReadResult(seenReads, event.sessionID, event.input, event.result);
+    }
+  });
+  await ctx.permission.hook("evaluate", async (event) => {
+    if (event.action !== "edit") return;
+    const ledger = await pair.state();
+    const task = workerFor(ledger, event.sessionID);
+    if (!task && !managed(event.agent)) {
+      const root = ledger[event.sessionID];
+      const pending = root?.tasks.some(active) ?? false;
+      if (!root?.enabled && !pending || event.agent === "plan") return;
+      if (!root?.enabled) {
         event.effect = "deny";
-        event.message = "This edit targets a claimed file or a path outside the Pair workspace.";
+        event.message = "Wait for previous Pair workers before editing.";
         return;
       }
       try {
-        if (task && active(task) && event.agent === workerAgent && event.resources.length && event.resources.every((path) => task.paths.includes(fileKey(task.directory, path)))) return;
+        if (event.resources.length && event.resources.every((path) => !claimed(ledger, fileKey(ctx.location.directory, path)))) return;
       } catch {
       }
       event.effect = "deny";
-      event.message = "This edit is outside the active Pair worker's write scope.";
-    });
-    await ctx.session.hook("prompt", (event) => {
-      grants.delete(event.sessionID);
-    });
-    await ctx.session.hook("compaction", async (event) => {
-      seenReads.delete(event.sessionID);
-      const ledger = await pair.state();
-      if (ledger[event.sessionID]?.enabled && Array.isArray(event.system)) {
-        event.system.push({
-          type: "text",
-          text: "Pair Mode compaction: preserve architectural decisions, current milestone stage, accepted tasks, remaining open issues/blockers, verification/test results, and explicit user requirements."
-        });
-      }
-    });
-    await ctx.session.hook("experimental.idle", async (event) => {
-      if (event.background?.length) return;
-      await pair.maybeCompactLead(event.sessionID);
-    });
-    await ctx.tool.transform((editor) => {
-      const files = { type: "array", items: string, maxItems: 24 };
-      const checks = { type: "array", items: string, maxItems: 8 };
-      const review = { type: "string", enum: ["lead", "auto", "independent"] };
-      const effort = { type: "string", enum: ["auto", "low", "medium", "high", "max"] };
-      const request_id = { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" };
-      const task_key = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,47}$" };
-      registerTool(editor, "pair_verdict", "Submit one independent verdict concisely (target <1200 chars, max 2500). Cite evidence and a reproducer for any defect.", object({
-        state: { type: "string", enum: ["pass", "changes", "blocked"] },
-        report: { type: "string", maxLength: reviewVerdictMax }
-      }), (input, tool) => pair.verdict(tool, input));
-      registerTool(editor, "pair_block", "Stop automatic fixes when a scope, decision or environment issue needs the Lead.", object({
-        reason: { type: "string", enum: ["scope", "decision", "environment"] }
-      }), (input, tool) => pair.block(tool, input.reason));
-      const batchTask = object({
-        task_key,
-        files,
-        inputs: files,
-        objective: string,
-        constraints: string,
-        acceptance: string,
-        checks,
-        review,
-        effort,
-        after: { type: "array", items: task_key, maxItems: 12 },
-        request_id,
-        continue_from: string
-      }, ["task_key", "files", "objective", "constraints", "acceptance"]);
-      registerTool(editor, "pair_outline", "Local declaration index for 1\u20136 relative files. Optional query filters signatures by substring before ranking. Read actual source for behavior; this index can omit symbols.", object({
-        files: { ...files, minItems: 1, maxItems: 6 },
-        query: { type: "string", maxLength: 160 }
-      }, ["files"]), (input, tool) => pair.outline(input, tool));
-      registerTool(editor, "pair_output", "Expand a recent Pair preview in this session without rerunning the tool. Use returned offset to continue. This is a snapshot, not current file state.", object({
-        id: string,
-        offset: { type: "integer", minimum: 0 },
-        limit: { type: "integer", minimum: 1, maximum: 16e3 }
-      }, ["id"]), async (input, tool) => {
-        const [root, ledger] = await Promise.all([pair.rootSession(tool.sessionID), pair.state()]);
-        pair.assertLead(ledger[tool.sessionID], root, tool.agent);
-        return outputs.expand(tool.sessionID, input);
+      event.message = "This edit targets a claimed file or a path outside the Pair workspace.";
+      return;
+    }
+    try {
+      if (task && active(task) && !task.blocker && event.agent === workerAgent && event.resources.length && event.resources.every((path) => task.paths.includes(fileKey(task.directory, path)))) return;
+    } catch {
+    }
+    event.effect = "deny";
+    event.message = "This edit is outside the active Pair worker's write scope.";
+  });
+  await ctx.session.hook("compaction", async (event) => {
+    seenReads.delete(event.sessionID);
+    const ledger = await pair.state();
+    if (ledger[event.sessionID]?.enabled && Array.isArray(event.system)) {
+      event.system.push({
+        type: "text",
+        text: "Pair Mode compaction: preserve architectural decisions, current milestone stage, accepted tasks, remaining open issues/blockers, verification/test results, and explicit user requirements."
       });
-      registerTool(editor, "pair_batch", "Run 1\u201312 tasks with after dependencies. Supply shared interfaces once for coupled modules. integration_checks runs named project suites once after all nodes succeed. Check ok and integration separately from individual acceptance.", object({
-        batch_id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,32}$" },
-        interfaces: string,
-        integration_checks: checks,
-        auto_accept: { type: "boolean" },
-        stop_on_failure: { type: "boolean" },
-        tasks: { type: "array", items: batchTask, minItems: 1, maxItems: 12 }
-      }, ["tasks"]), (input, tool) => pair.batch(input, tool));
-      registerTool(editor, "pair_run", "Implement, check, review and repair one contract. Default review is Lead review (lowest cost); set review=independent only for high-risk or large unfamiliar changes. Pass continue_from (prior task_id) to reuse a warm worker on sequential tasks touching the same files.", object({
-        request_id,
-        task_key,
-        files,
-        inputs: files,
-        objective: string,
-        constraints: string,
-        acceptance: string,
-        checks,
-        review,
-        effort,
-        continue_from: string
-      }, ["request_id", "task_key", "files", "objective", "constraints", "acceptance"]), (input, tool) => pair.run(input, tool));
-      registerTool(editor, "pair_quick_fix", "One known low-risk change on one file. Request auto_accept only for a trivial change with an operator-approved behavioral check.", object({
-        task_key,
-        file: string,
-        spec: string,
-        checks,
-        request_id,
-        effort,
-        auto_accept: { type: "boolean" }
-      }, ["task_key", "file", "spec"]), (input, tool) => pair.quick(input, tool));
-      registerTool(editor, "pair_delegate", "Start an independent file-scoped worker asynchronously. Join using pair_wait (use any=true to wake as soon as the first parallel worker finishes).", object({
-        task_key,
-        files,
-        spec: string,
-        request_id,
-        inputs: files,
-        checks,
-        review,
-        effort,
-        continue_from: string
-      }, ["task_key", "files", "spec"]), (input, tool) => pair.launch(input, tool, false));
-      registerTool(editor, "pair_fix", "Send a narrower fix brief to the same worker only if fixesLeft > 0. For tiny tweaks, edit directly and use pair_accept(verify=true).", object({
-        task_id: string,
-        spec: string,
-        review,
-        effort
-      }, ["task_id", "spec"]), (input, tool) => pair.launch(input, tool, true));
-      registerTool(
-        editor,
-        "pair_wait",
-        "Join one task, all new tasks, or the first finished task (any=true, keeps Lead prompt cache warm during parallel runs). Runs checks, bounded repairs, optional independent review, and returns diffs.",
-        object({ task_id: string, any: { type: "boolean" } }, []),
-        (input, tool) => pair.join(input, tool)
-      );
-      registerTool(
-        editor,
-        "pair_status",
-        "Show slots and outstanding tasks. detail adds usage, metrics and history.",
-        object({ detail: { type: "boolean" } }, []),
-        (input, tool) => input.detail ? pair.status(tool.sessionID) : pair.compact(tool.sessionID)
-      );
-      registerTool(
-        editor,
-        "pair_result",
-        "Get a current receipt by task_id or request_id. detail expands the diff, inputs, timing and review evidence.",
-        object({ task_id: string, request_id, detail: { type: "boolean" } }, []),
-        (input, tool) => pair.result(tool.sessionID, input, tool)
-      );
-      registerTool(
-        editor,
-        "pair_verify",
-        "Refresh stale checks, or pass review='independent' to escalate a completed Lead-reviewed task to an independent DeepSeek reviewer on demand.",
-        object({ task_id: string, brief: string, review: { type: "string", enum: ["independent"] } }, ["task_id"]),
-        (input, tool) => pair.finish(input, tool, true)
-      );
-      const acceptItem = object({
-        task_id: string,
-        revision: string,
-        evidence: string,
-        verify: { type: "boolean" }
-      }, ["task_id"]);
-      registerTool(
-        editor,
-        "pair_accept",
-        "Record Lead acceptance for one task (task_id + evidence) or multiple tasks at once (tasks array). Set verify=true to re-run configured checks and accept in one step after a direct Lead tweak.",
-        object({
-          task_id: string,
-          revision: string,
-          evidence: string,
-          verify: { type: "boolean" },
-          tasks: { type: "array", items: acceptItem, minItems: 1, maxItems: 16 }
-        }, []),
-        (input, tool) => pair.accept(tool.sessionID, tool.agent, input, false, tool)
-      );
-      registerTool(editor, "pair_smart_fix", "Authorize one exact Lead edit in a worker's exhausted scope.", object({
-        task_id: string,
-        file: string,
-        before: string,
-        after: string,
-        reason: string
-      }), async (input, tool) => {
-        const [native, ledger, config] = await Promise.all([pair.rootSession(tool.sessionID), pair.state(), pair.prefs()]);
-        const root = ledger[tool.sessionID];
-        pair.assertLead(root, native, tool.agent);
-        const task = root.tasks.find((item) => item.id === input.task_id);
-        const file = fileKey(native.location.directory, input.file);
-        const reason = brief(input.reason, "Exception reason");
-        if (!task?.created || active(task) || task.status === "accepted" || !task.paths.includes(file) || claimed(ledger, file)) {
-          throw new PairError("Only an unclaimed file in an exhausted worker scope qualifies.");
-        }
-        const total = root.tasks.filter((item) => item.key === task.key).reduce((sum, item) => sum + item.attempts, 0);
-        if (task.fixes < config.maxFixes && total < config.maxAttempts) throw new PairError("Use pair_fix while attempts remain.");
-        const { before, after } = input;
-        if (!exactReplacement({ before, after })) throw new PairError("Supply the exact replacement.");
-        grants.set(tool.sessionID, { agent: tool.agent, file, before, after, taskID: task.id, attempts: task.attempts });
-        return `Authorized one exact edit. Reason: ${reason}. Review and rerun checks afterwards.`;
-      });
+    }
+  });
+  await ctx.session.hook("experimental.idle", async (event) => {
+    if (event.background?.length) return;
+    await pair.maybeCompactLead(event.sessionID);
+  });
+  await ctx.tool.transform((editor) => {
+    const files = { type: "array", items: string2, maxItems: 24 };
+    const checks = { type: "array", items: string2, maxItems: 8 };
+    const review = { type: "string", enum: ["lead", "auto", "independent"] };
+    const effort = { type: "string", enum: ["auto", "low", "medium", "high", "max"] };
+    const request_id = { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" };
+    const task_key = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,47}$" };
+    registerTool(editor, "pair_verdict", "Submit one independent verdict concisely (target <1200 chars, max 2500). Cite evidence and a reproducer for any defect.", object2({
+      state: { type: "string", enum: ["pass", "changes", "blocked"] },
+      report: { type: "string", maxLength: reviewVerdictMax }
+    }), (input, tool) => pair.verdict(tool, input));
+    registerTool(editor, "pair_block", "Stop automatic fixes when a scope, decision or environment issue needs the Lead.", object2({
+      reason: { type: "string", enum: ["scope", "decision", "environment"] }
+    }), (input, tool) => pair.block(tool, input.reason));
+    const batchTask = object2({
+      task_key,
+      files,
+      inputs: files,
+      objective: string2,
+      constraints: string2,
+      acceptance: string2,
+      checks,
+      review,
+      effort,
+      after: { type: "array", items: task_key, maxItems: 12 },
+      request_id,
+      continue_from: string2
+    }, ["task_key", "files", "objective", "constraints", "acceptance"]);
+    registerTool(editor, "pair_outline", "Local declaration index for 1\u20136 relative files. Optional query filters signatures by substring before ranking. Read actual source for behavior; this index can omit symbols.", object2({
+      files: { ...files, minItems: 1, maxItems: 6 },
+      query: { type: "string", maxLength: 160 }
+    }, ["files"]), (input, tool) => pair.outline(input, tool));
+    registerTool(editor, "pair_output", "Expand a recent Pair preview in this session without rerunning the tool. Use returned offset to continue. This is a snapshot, not current file state.", object2({
+      id: string2,
+      offset: { type: "integer", minimum: 0 },
+      limit: { type: "integer", minimum: 1, maximum: 16e3 }
+    }, ["id"]), async (input, tool) => {
+      const [root, ledger] = await Promise.all([pair.rootSession(tool.sessionID), pair.state()]);
+      pair.assertLead(ledger[tool.sessionID], root, tool.agent);
+      return outputs.expand(tool.sessionID, input);
     });
-    await ctx.command.transform((editor) => {
-      editor.add({
-        name: "pair",
-        description: "Pair Mode in this session: /pair on|off|status|prompts [lead|worker|reviewer]",
-        async execute({ sessionID, prompt }) {
-          const parts = prompt.text.trim().toLowerCase().split(/\s+/).filter(Boolean);
-          const argument = parts[0] || "status";
-          const report = async () => {
-            if (argument === "prompts") {
-              const role = parts[1];
-              const roles = ["lead", "worker", "reviewer"];
-              if (role && !roles.includes(role)) throw new PairError("Usage: /pair prompts [lead|worker|reviewer]");
-              const info = await pair.prompts(sessionID);
-              const header = `Pair Mode system prompts (${info.pinned ? "active pinned session" : "saved settings"} \xB7 defaultReview=${info.defaultReview})`;
-              const selected = role ? [role] : roles;
-              const sections = selected.map((name) => `### ${name[0].toUpperCase()}${name.slice(1)} (${info.prompts[name].length} chars)
+    registerTool(editor, "pair_batch", "Run 1\u201312 tasks with after dependencies. Supply shared interfaces once for coupled modules. integration_checks runs named project suites once after all nodes succeed. Check ok and integration separately from individual acceptance.", object2({
+      batch_id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,32}$" },
+      interfaces: string2,
+      integration_checks: checks,
+      auto_accept: { type: "boolean" },
+      stop_on_failure: { type: "boolean" },
+      tasks: { type: "array", items: batchTask, minItems: 1, maxItems: 12 }
+    }, ["tasks"]), (input, tool) => pair.batch(input, tool));
+    registerTool(editor, "pair_run", "Implement, check, review and repair one contract. Default review is Lead review (lowest cost); set review=independent only for high-risk or large unfamiliar changes. Pass continue_from (prior task_id) to reuse a warm worker on sequential tasks touching the same files.", object2({
+      request_id,
+      task_key,
+      files,
+      inputs: files,
+      objective: string2,
+      constraints: string2,
+      acceptance: string2,
+      checks,
+      review,
+      effort,
+      continue_from: string2
+    }, ["request_id", "task_key", "files", "objective", "constraints", "acceptance"]), (input, tool) => pair.run(input, tool));
+    registerTool(editor, "pair_quick_fix", "One known low-risk change on one file. Request auto_accept only for a trivial change with an operator-approved behavioral check.", object2({
+      task_key,
+      file: string2,
+      spec: string2,
+      checks,
+      request_id,
+      effort,
+      auto_accept: { type: "boolean" }
+    }, ["task_key", "file", "spec"]), (input, tool) => pair.quick(input, tool));
+    registerTool(editor, "pair_delegate", "Start an independent file-scoped worker asynchronously. Join using pair_wait (use any=true to wake as soon as the first parallel worker finishes).", object2({
+      task_key,
+      files,
+      spec: string2,
+      request_id,
+      inputs: files,
+      checks,
+      review,
+      effort,
+      continue_from: string2
+    }, ["task_key", "files", "spec"]), (input, tool) => pair.launch(input, tool, false));
+    registerTool(editor, "pair_fix", "Send a narrower fix brief to the same worker only if fixesLeft > 0. For tiny tweaks, edit directly and use pair_accept(verify=true).", object2({
+      task_id: string2,
+      spec: string2,
+      review,
+      effort
+    }, ["task_id", "spec"]), (input, tool) => pair.launch(input, tool, true));
+    registerTool(
+      editor,
+      "pair_wait",
+      "Join one task, all new tasks, or the first finished task (any=true, keeps Lead prompt cache warm during parallel runs). Runs checks, bounded repairs, optional independent review, and returns diffs.",
+      object2({ task_id: string2, any: { type: "boolean" } }, []),
+      (input, tool) => pair.join(input, tool)
+    );
+    registerTool(
+      editor,
+      "pair_status",
+      "Show slots and outstanding tasks. detail adds usage, metrics and history.",
+      object2({ detail: { type: "boolean" } }, []),
+      (input, tool) => input.detail ? pair.status(tool.sessionID) : pair.compact(tool.sessionID)
+    );
+    registerTool(
+      editor,
+      "pair_result",
+      "Get a current receipt by task_id or request_id. detail expands the diff, inputs, timing and review evidence.",
+      object2({ task_id: string2, request_id, detail: { type: "boolean" } }, []),
+      (input, tool) => pair.result(tool.sessionID, input, tool)
+    );
+    registerTool(
+      editor,
+      "pair_verify",
+      "Refresh stale checks, recover a failed/interrupted/blocked task after Lead edits (recover=true), or pass review='independent' to escalate a completed Lead-reviewed task to an independent reviewer on demand.",
+      object2({
+        task_id: string2,
+        brief: string2,
+        review: { type: "string", enum: ["independent"] },
+        recover: { type: "boolean" }
+      }, ["task_id"]),
+      (input, tool) => pair.finish(input, tool, true)
+    );
+    const acceptItem = object2({
+      task_id: string2,
+      revision: string2,
+      evidence: string2,
+      verify: { type: "boolean" }
+    }, ["task_id"]);
+    registerTool(
+      editor,
+      "pair_accept",
+      "Record Lead acceptance for one task (task_id + evidence) or multiple tasks at once (tasks array). Set verify=true to re-run configured checks and accept in one step after a direct Lead tweak.",
+      object2({
+        task_id: string2,
+        revision: string2,
+        evidence: string2,
+        verify: { type: "boolean" },
+        tasks: { type: "array", items: acceptItem, minItems: 1, maxItems: 16 }
+      }, []),
+      (input, tool) => pair.accept(tool.sessionID, tool.agent, input, false, tool)
+    );
+  });
+  await ctx.command.transform((editor) => {
+    editor.add({
+      name: "pair",
+      description: "Pair Mode in this session: /pair on|off|status|prompts [lead|worker|reviewer]",
+      async execute({ sessionID, prompt }) {
+        const parts = prompt.text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        const argument = parts[0] || "status";
+        const report = async () => {
+          if (argument === "prompts") {
+            const role = parts[1];
+            const roles = ["lead", "worker", "reviewer"];
+            if (role && !roles.includes(role)) throw new PairError("Usage: /pair prompts [lead|worker|reviewer]");
+            const info = await pair.prompts(sessionID);
+            const header = `Pair Mode system prompts (${info.pinned ? "active pinned session" : "saved settings"} \xB7 defaultReview=${info.defaultReview})`;
+            const selected = role ? [role] : roles;
+            const sections = selected.map((name) => `### ${name[0].toUpperCase()}${name.slice(1)} (${info.prompts[name].length} chars)
 \`\`\`text
 ${info.prompts[name]}
 \`\`\``);
-              return `${header}
+            return `${header}
 
 ${sections.join("\n\n")}`;
-            }
-            if (!["on", "off", "status"].includes(argument)) throw new PairError("Usage: /pair on|off|status|prompts [role]");
-            const view = argument === "status" ? await pair.status(sessionID) : await setEnabled(sessionID, argument === "on");
-            const work = view.tasks.map((task) => `${task.key}: ${task.status}`).join(", ");
-            return `Pair Mode ${view.enabled ? "on" : "off"}. Lead: ${view.lead || "unset"}; Next worker: ${view.worker || "unset"}.${work ? ` Tasks: ${work}.` : ""}`;
-          };
-          let text;
-          try {
-            text = await report();
-          } catch (error) {
-            if (!(error instanceof PairError)) throw error;
-            text = error.message;
           }
-          const description = argument === "prompts" ? "Pair Mode system prompts" : text;
-          await ctx.session.synthetic({ sessionID, text, description, resume: false });
+          if (!["on", "off", "status"].includes(argument)) throw new PairError("Usage: /pair on|off|status|prompts [role]");
+          const view = argument === "status" ? await pair.status(sessionID) : await setEnabled(sessionID, argument === "on");
+          const work = view.tasks.map((task) => `${task.key}: ${task.status}`).join(", ");
+          return `Pair Mode ${view.enabled ? "on" : "off"}. Lead: ${view.lead || "unset"}; Next worker: ${view.worker || "unset"}.${work ? ` Tasks: ${work}.` : ""}`;
+        };
+        let text;
+        try {
+          text = await report();
+        } catch (error) {
+          if (!(error instanceof PairError)) throw error;
+          text = error.message;
         }
-      });
+        const description = argument === "prompts" ? "Pair Mode system prompts" : text;
+        await ctx.session.synthetic({ sessionID, text, description, resume: false });
+      }
     });
-    const rpc = (run) => async (input, call) => {
+  });
+  const rpc = (run) => async (input, call) => {
+    try {
+      return await run(input);
+    } catch (error) {
+      if (error instanceof PairError || error?._tag === "SessionNotFoundError") {
+        return call.error("rejected", error.message, { message: error.message });
+      }
+      throw error;
+    }
+  };
+  await ctx.rpc.register(Pair2, {
+    status: rpc(({ sessionID }) => pair.status(sessionID)),
+    setEnabled: rpc(({ sessionID, enabled }) => setEnabled(sessionID, enabled)),
+    settings: rpc(() => pair.preferences()),
+    prompts: rpc(({ sessionID }) => pair.prompts(sessionID)),
+    save: rpc((input) => pair.save(input))
+  });
+  const controller = new AbortController();
+  const { signal } = controller;
+  void (async () => {
+    for await (const event of ctx.event.subscribe({ types: ["session.inbox.cancelled", "session.inbox.enqueued"], signal })) {
       try {
-        return await run(input);
+        if (event?.type === "session.inbox.enqueued") pair.userQueued(event.data);
+        else if (event?.type === "session.inbox.cancelled") await pair.cancelled(event.data);
       } catch (error) {
-        if (error instanceof PairError || error?._tag === "SessionNotFoundError") {
-          return call.error("rejected", error.message, { message: error.message });
-        }
-        throw error;
+        if (!signal.aborted) console.error("Pair inbox event error:", error?.message ?? error);
       }
-    };
-    await ctx.rpc.register(Pair, {
-      status: rpc(({ sessionID }) => pair.status(sessionID)),
-      setEnabled: rpc(({ sessionID, enabled }) => setEnabled(sessionID, enabled)),
-      settings: rpc(() => pair.preferences()),
-      prompts: rpc(({ sessionID }) => pair.prompts(sessionID)),
-      save: rpc((input) => pair.save(input))
-    });
-    const controller = new AbortController();
-    const { signal } = controller;
-    void (async () => {
-      for await (const event of ctx.event.subscribe({ types: ["session.inbox.cancelled", "session.inbox.enqueued"], signal })) {
-        if (event.type === "session.inbox.enqueued") pair.userQueued(event.data);
-        else await pair.cancelled(event.data);
-      }
-    })().catch((error) => {
-      if (!signal.aborted) console.error("Pair inbox subscription stopped:", error.message);
-    });
-    return () => {
-      controller.abort();
-      pair.dispose();
-    };
+    }
+  })().catch((error) => {
+    if (!signal.aborted) console.error("Pair inbox subscription stopped:", error?.message ?? error);
+  });
+  return () => {
+    controller.abort();
+    pair.dispose();
+  };
+}
+
+// plugin.js
+var plugin_default = Plugin.define({
+  id: "pair-mode",
+  setup(ctx) {
+    return setupPlugin(ctx, { ToolError, Pair });
   }
 });
 export {

@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { editInput, exactReplacement, fileKey, fileScope, isThirdPartyPath, leadFiles, leadPatchInput, modelRef, resolveWorkerRoute, sameRoute, settings, workerPatchFiles } from "./policy.js"
+import { editInput, fileKey, fileScope, isThirdPartyPath, leadFiles, modelRef, resolveWorkerRoute, sameRoute, settings, workerPatchFiles } from "./policy.js"
 import { appendResultNote, capShellOutput, dedupeReadResult } from "./shaping.js"
 import { extractOutline, symbolMap } from "./symbols.js"
-import { checkVector, commands, contract, discoverPythonTests } from "./contract.js"
+import { checkVector, commands, contract, discoverPythonTests, staticCheckConfig } from "./contract.js"
 
 test("OpenCode's implicit default variant does not mask a real route change", () => {
   const model = { providerID: "test", id: "worker", enabled: true, capabilities: { tools: true }, variants: [{ id: "high" }] }
@@ -23,10 +23,13 @@ test("OpenCode's implicit default variant does not mask a real route change", ()
   assert.throws(() => settings({ reviewer: "bad route" }), /reviewer/)
 })
 
-test("third-party path guard blocks .venv, node_modules, and site-packages for reviewers", () => {
-  assert.equal(isThirdPartyPath("/repo", { path: ".venv/Lib/site-packages/uiautomation.py" }), true)
+test("third-party path guard blocks .venv, node_modules, and site-packages for reviewers without blocking grep regexes", () => {
+  assert.equal(isThirdPartyPath("/repo", { path: ".venv/Lib/site-packages/uiautomation.py" }, "read"), true)
+  assert.equal(isThirdPartyPath("/repo", { pattern: "**/node_modules/**" }, "glob"), true)
   assert.equal(isThirdPartyPath("/repo", { pattern: "**/node_modules/**" }), true)
-  assert.equal(isThirdPartyPath("/repo", { filePath: "/repo/src/app.py" }), false)
+  assert.equal(isThirdPartyPath("/repo", { pattern: "node_modules", path: "src/policy.js" }, "grep"), false)
+  assert.equal(isThirdPartyPath("/repo", { pattern: "foo", include: "**/.venv/**" }, "grep"), true)
+  assert.equal(isThirdPartyPath("/repo", { filePath: "/repo/src/app.py" }, "read"), false)
 })
 
 test("file claims resolve aliases to one exact path, including new files", (t) => {
@@ -41,29 +44,21 @@ test("file claims resolve aliases to one exact path, including new files", (t) =
   assert.throws(() => fileScope(directory, [join(directory, "owned.txt")]), /relative/)
 })
 
-test("ordinary edits are scoped by path, while a fallback grant requires an exact replacement", () => {
+test("ordinary Lead edits and patches extract all explicit target paths while Worker patches stay narrower", () => {
   const edit = { filePath: "file", oldString: "old", newString: "new\n".repeat(80), replaceAll: true }
   assert.deepEqual(leadFiles("edit", edit), ["file"])
   assert.deepEqual(leadFiles("write", { file_path: "other", content: edit.newString }), ["other"])
-  assert.equal(exactReplacement(editInput(edit)), false)
-  assert.equal(exactReplacement(editInput({ ...edit, replaceAll: false })), true)
-  assert.equal(exactReplacement(editInput({ file_path: "file", old_string: "old", new_string: "" })), true)
-})
-
-test("Lead claims cover all patch targets; Worker and exact fallback rules remain narrower", () => {
+  assert.equal(editInput({ file_path: "file", old_string: "old", new_string: "" }).file, "file")
   const patch = {
     patchText: "*** Begin Patch\n*** Update File: first.txt\n@@\n-old\n+new\n*** End Patch",
   }
   assert.deepEqual(workerPatchFiles(patch), ["first.txt"])
-  assert.deepEqual(leadPatchInput(patch), { file: "first.txt", before: "old", after: "new" })
   const move = { patchText: patch.patchText.replace("@@", "*** Move to: outside.txt\n@@") }
   assert.deepEqual(leadFiles("patch", move), ["first.txt", "outside.txt"])
   assert.deepEqual(workerPatchFiles(move), [])
-  assert.deepEqual(leadPatchInput(move), {})
   const twoFiles = { patchText: patch.patchText.replace("*** End Patch", "*** Add File: second.txt\n+second\n*** End Patch") }
   assert.deepEqual(leadFiles("patch", twoFiles), ["first.txt", "second.txt"])
   assert.deepEqual(workerPatchFiles(twoFiles), ["first.txt", "second.txt"])
-  assert.deepEqual(leadPatchInput(twoFiles), {})
 })
 
 test("worker route uses configured variant by default and honors explicit effort override including max", () => {
@@ -151,12 +146,35 @@ test("Python outlines retain multiline APIs, declaring classes, defaults and ret
   assert.doesNotMatch(map, /user key/)
 })
 
-test("python-tests auto-discovers sibling and declared test files even when checks only lists python-syntax", (t) => {
+test("Python outlines preserve methods inside multiline class headers and unindented docstrings", () => {
+  const source = [
+    "class Widget(",
+    "    BaseWidget,",
+    "    ScrollMixin,",
+    "):",
+    '    """Summary line',
+    "unindented docstring detail",
+    '    """',
+    "    def render(self, width: int) -> None:",
+    "        pass",
+    "    async def refresh(self) -> bool:",
+    "        return True",
+  ].join("\n")
+  const map = extractOutline("widget.py", source)
+  assert.match(map, /L1: class Widget\( BaseWidget, ScrollMixin, \)/)
+  assert.match(map, /L8: Widget\.render\(self, width: int\) -> None/)
+  assert.match(map, /L10: Widget\.refresh\(self\) -> bool/)
+})
+
+test("python-tests discovers *_test.py siblings and staticCheckConfig ignores dynamic sibling changes", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "opencode-pair-pytests-"))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   writeFileSync(join(directory, "popup_commands.py"), "x = 1\n", "utf8")
   writeFileSync(join(directory, "test_popup_commands.py"), "import unittest\n", "utf8")
+  writeFileSync(join(directory, "extra.py"), "x = 2\n", "utf8")
+  writeFileSync(join(directory, "extra_test.py"), "import unittest\n", "utf8")
   assert.deepEqual(discoverPythonTests(directory, ["popup_commands.py"]), ["test_popup_commands.py"])
+  assert.deepEqual(discoverPythonTests(directory, ["extra.py"]), ["extra_test.py"])
   // Declared new test file not yet on disk is included when includePending=true
   assert.deepEqual(discoverPythonTests(directory, ["new_mod.py", "test_new_mod.py"], { includePending: true }), ["test_new_mod.py"])
 
@@ -167,6 +185,9 @@ test("python-tests auto-discovers sibling and declared test files even when chec
     checks: ["python-syntax"],
   }, directory, catalog)
   assert.deepEqual(planned.fields.checks, ["python-syntax", "python-tests"])
+  const beforeHash = staticCheckConfig(catalog, planned.fields.checks, planned.fields.files)
+  writeFileSync(join(directory, "popup_commands_test.py"), "import unittest\n", "utf8")
+  assert.equal(staticCheckConfig(catalog, planned.fields.checks, planned.fields.files), beforeHash)
 })
 
 test("deduplicate only whole Python test modules under equivalent commands for this task", (t) => {

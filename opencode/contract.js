@@ -2,9 +2,14 @@ import { createHash } from "node:crypto"
 import { createReadStream, existsSync } from "node:fs"
 import { spawn } from "node:child_process"
 import { basename, dirname, join, relative, resolve } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import { brief, fileScope, PairError, taskKey } from "./policy.js"
 
 const isPythonTestFile = (file) => /(?:^|[\\/])(?:test_[^\\/]+|[^\\/]+_test)\.py$/i.test(file)
+const normCompare = (value) => {
+  const clean = value.replaceAll("\\", "/").replace(/^\.\//, "")
+  return process.platform === "win32" ? clean.toLowerCase() : clean
+}
 
 export function discoverPythonTests(directory, files, { includePending = false } = {}) {
   const found = new Set()
@@ -19,7 +24,9 @@ export function discoverPythonTests(directory, files, { includePending = false }
     const stem = basename(file).replace(/\.py$/i, "")
     const candidates = [
       dir === "." ? `test_${stem}.py` : join(dir, `test_${stem}.py`),
+      dir === "." ? `${stem}_test.py` : join(dir, `${stem}_test.py`),
       join("tests", `test_${stem}.py`),
+      join("tests", `${stem}_test.py`),
     ]
     for (const candidate of candidates) {
       const normalized = candidate.replaceAll("\\", "/")
@@ -34,21 +41,25 @@ export function discoverPythonTests(directory, files, { includePending = false }
 function uncoveredTests(tests, catalog, checks, directory) {
   const base = catalog.get("python-tests")
   const covered = new Set()
+  const sameExe = (a, b) => {
+    if (normCompare(a) === normCompare(b)) return true
+    if (!directory || !/[\\/]/.test(a) || !/[\\/]/.test(b)) return false
+    return normCompare(relative(resolve(directory, a), resolve(directory, b))) === ""
+  }
   for (const name of checks) {
     if (name === "python-tests") continue
     const cmd = catalog.get(name)
     if (!cmd || cmd.length <= base.length) continue
-    if (cmd[0] !== base[0] && (!directory || !/[\\/]/.test(cmd[0]) || !/[\\/]/.test(base[0]) ||
-        relative(resolve(directory, cmd[0]), resolve(directory, base[0])) !== "")) continue
+    if (!sameExe(cmd[0], base[0])) continue
     if (!base.slice(1).every((part, i) => cmd[i + 1] === part)) continue
     const targets = cmd.slice(base.length)
     if (targets.some((arg) => arg.startsWith("-") || arg === "discover")) continue
     for (const arg of targets) {
-      if (arg.endsWith(".py")) covered.add(arg.replaceAll("\\", "/").replace(/^\.\//, ""))
-      else if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(arg)) covered.add(arg.replaceAll(".", "/") + ".py")
+      if (/\.py$/i.test(arg)) covered.add(normCompare(arg))
+      else if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(arg)) covered.add(normCompare(arg.replaceAll(".", "/") + ".py"))
     }
   }
-  return tests.filter((name) => !covered.has(name.replaceAll("\\", "/").replace(/^\.\//, "")))
+  return tests.filter((name) => !covered.has(normCompare(name)))
 }
 
 export function checkVector(name, catalog, files, directory, { includePending = false, checks = [] } = {}) {
@@ -65,6 +76,22 @@ export function checkVector(name, catalog, files, directory, { includePending = 
     return [...argv, ...tests]
   }
   return argv
+}
+
+// Hash only static operator-configured check definitions and declared Python
+// targets, never live sibling-file discovery on disk (so parallel tasks adding
+// or removing test files never trip false "Configured checks changed" errors).
+export function staticCheckConfig(catalog, checks = [], files = []) {
+  const python = files.filter((file) => /\.py$/i.test(file))
+  return digest(checks.map((name) => {
+    const argv = catalog.get(name)
+    if (!argv) return null
+    if (name === "python-syntax") return [...argv, ...python]
+    if (name === "python-tests") {
+      return [argv, checks.filter((other) => other !== "python-tests").map((other) => catalog.get(other) ?? null)]
+    }
+    return argv
+  }))
 }
 
 export const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
@@ -126,8 +153,10 @@ export function contract(input, directory, catalog, checkFor = {}, defaultReview
       selected.push("python-syntax")
     }
     for (const file of files) {
-      const path = basename(file)
-      const name = checkFor[path] ?? checkFor[path.replace(/^test_/, "")]
+      const rel = file.replaceAll("\\", "/")
+      const base = basename(file)
+      const stripped = base.replace(/^test_/, "").replace(/_test(\.py)$/i, "$1")
+      const name = checkFor[rel] ?? checkFor[base] ?? checkFor[stripped]
       if (typeof name !== "string" || selected.includes(name)) continue
       if (!catalog.has(name)) throw new PairError(`Unknown configured check: ${name}.`)
       selected.push(name)
@@ -138,7 +167,7 @@ export function contract(input, directory, catalog, checkFor = {}, defaultReview
     }
     if (selected.length > 8) throw new PairError("Choose up to eight named checks explicitly for this scope.")
   }
-  const checkConfig = digest(selected.map((name) => checkVector(name, catalog, files, directory, { includePending: true, checks: selected })))
+  const checkConfig = staticCheckConfig(catalog, selected, files)
   const fingerprint = digest({ key, paths, readPaths, checks: selected, checkConfig, spec, review })
   return { spec, fields: { key, files, paths, inputs, readPaths, checks: selected, checkConfig, request, fingerprint, review } }
 }
@@ -189,40 +218,80 @@ export async function runCheck(ctx, tool, name, argv, directory) {
   })
   tool.signal.throwIfAborted()
   const start = Date.now()
-  const signal = AbortSignal.any([tool.signal, AbortSignal.timeout(120_000)])
-  return new Promise((resolve) => {
-    const child = spawn(argv[0], argv.slice(1), {
-      cwd: directory, shell: false, windowsHide: true, signal, killSignal: "SIGKILL",
-      stdio: ["ignore", "pipe", "pipe"],
-    })
+  const timeout = AbortSignal.timeout(120_000)
+  const signal = AbortSignal.any([tool.signal, timeout])
+  return new Promise((done) => {
+    let settled = false
+    let errorTimer = null
     let error = null
-    // Hash head for failure deduplication and keep a bounded sanitized tail
-    // in memory so workers see tracebacks without re-running the check.
-    const hash = createHash("sha256")
-    let remaining = 4096
+    const stdoutHash = createHash("sha256")
+    const stderrHash = createHash("sha256")
+    const stdoutDecoder = new StringDecoder("utf8")
+    const stderrDecoder = new StringDecoder("utf8")
     let tail = ""
     const maxTail = 2048
-    for (const stream of [child.stdout, child.stderr]) {
+    const appendTail = (raw) => {
+      const text = stripAnsi(raw)
+      if (text) tail = (tail + text).slice(-maxTail)
+    }
+    const finish = (code, killed) => {
+      if (settled) return
+      settled = true
+      if (errorTimer) clearTimeout(errorTimer)
+      appendTail(stdoutDecoder.end())
+      appendTail(stderrDecoder.end())
+      const problem = timeout.aborted && !tool.signal.aborted
+        ? "timeout"
+        : signal.aborted ? "stopped" : error || killed
+      // Prevent empty unittest runs ("Ran 0 tests ... OK") from falsely passing behavioral checks.
+      const zeroTests = name === "python-tests" && code === 0 && !problem && /\bRan 0 tests?\b/.test(tail)
+      const effectiveCode = zeroTests ? 1 : code
+      const excerpt = effectiveCode !== 0 && tail.trim()
+        ? (zeroTests ? `${tail.trim()}\n[Pair] python-tests executed 0 tests; add unittest.TestCase test methods.` : tail.trim())
+        : (zeroTests ? "[Pair] python-tests executed 0 tests; add unittest.TestCase test methods." : undefined)
+      done({
+        name, code: effectiveCode, ms: Date.now() - start,
+        ...(problem ? { error: problem } : {}),
+        ...(effectiveCode !== 0 ? {
+          fingerprint: zeroTests
+            ? digest([name, "no-tests"])
+            : digest([name, effectiveCode, stdoutHash.digest("hex"), stderrHash.digest("hex")]),
+        } : {}),
+        ...(excerpt ? { output: excerpt } : {}),
+      })
+    }
+
+    let child
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        cwd: directory, shell: false, windowsHide: true, signal, killSignal: "SIGKILL",
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+    } catch (issue) {
+      error = issue.code || "error"
+      finish(null, null)
+      return
+    }
+
+    const attach = (stream, hash, decoder) => {
+      let remaining = 4096
       stream.on("data", (chunk) => {
         const part = chunk.subarray(0, remaining)
         if (part.length) hash.update(part)
         remaining -= part.length
-        const text = stripAnsi(chunk.toString("utf8"))
-        if (text) {
-          tail = (tail + text).slice(-maxTail)
-        }
+        appendTail(decoder.write(chunk))
       })
     }
-    child.on("error", (issue) => { error = issue.code || "error" })
-    child.once("close", (code, killed) => {
-      const problem = signal.aborted ? "stopped" : error || killed
-      const excerpt = code !== 0 && tail.trim() ? tail.trim() : undefined
-      resolve({
-        name, code, ms: Date.now() - start,
-        ...(problem ? { error: problem } : {}),
-        ...(code !== 0 ? { fingerprint: digest([name, code, hash.digest("hex")]) } : {}),
-        ...(excerpt ? { output: excerpt } : {}),
-      })
+    attach(child.stdout, stdoutHash, stdoutDecoder)
+    attach(child.stderr, stderrHash, stderrDecoder)
+    child.on("error", (issue) => {
+      error = issue.code || "error"
+      // Node's spawn does not guarantee 'close' after an immediate spawn error.
+      if (!settled && !errorTimer) {
+        errorTimer = setTimeout(() => finish(null, null), 100)
+        errorTimer.unref?.()
+      }
     })
+    child.once("close", (code, killed) => finish(code, killed))
   })
 }

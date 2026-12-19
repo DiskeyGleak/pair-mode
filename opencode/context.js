@@ -2,9 +2,11 @@
 // context/usage object. Message storage includes data never sent to the model.
 export function lastInputUsage(info) {
   const valid = (n) => Number.isSafeInteger(n) && n >= 0
-  const usage = (input, read = 0, write = 0) => {
-    if (![input, read, write].every(valid)) return undefined
-    const tokens = input + read + write
+  const usage = (input, read, write) => {
+    const r = read ?? 0
+    const w = write ?? 0
+    if (![input, r, w].every(valid)) return undefined
+    const tokens = input + r + w
     return tokens > 0 && valid(tokens) ? tokens : undefined
   }
   if (!Array.isArray(info)) {

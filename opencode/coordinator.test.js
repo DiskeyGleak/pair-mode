@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { claimed, coordinator } from "./coordinator.js"
+import { claimed, coordinator, getWorkspaceQueues } from "./coordinator.js"
+import { runCheck } from "./contract.js"
 import { fileKey } from "./policy.js"
 import { leadPrompt } from "./prompts.js"
 import { lastInputUsage } from "./context.js"
@@ -1033,4 +1034,248 @@ test("pair_wait yields immediately when user sends a message and wakes Lead when
   assert.equal(synthetics[0].resume, true)
   assert.match(synthetics[0].description, /1 task/)
   pair.dispose()
+})
+
+
+test("lastInputUsage tolerates null cache read/write fields", () => {
+  assert.deepEqual(
+    lastInputUsage([{ type: "assistant", id: "m1", tokens: { input: 50000, cache: { read: null, write: null } } }]),
+    { tokens: 50000, step: "m1" },
+  )
+})
+
+test("pair_batch reconciles already-finished workers before checking slots and avoids long request_id collisions", async (t) => {
+  const { pair, ctx, write, finish } = await fixture(t, { maxParallel: 1 })
+  // Launch a worker and finish it in OpenCode WITHOUT calling status/wait first (ledger still says running)
+  const prior = await pair.launch({ ...request, request_id: "prior", task_key: "prior", files: ["prior.txt"], inputs: [] }, tool(), false)
+  finish(prior.id)
+
+  let step = 0
+  ctx.session.wait = ({ sessionID }) => {
+    if (++step === 1) write("a", "a.txt")
+    else write("b", "b.txt")
+    finish(sessionID)
+  }
+  const longBatch = "b".repeat(32)
+  const out = await pair.batch({
+    batch_id: longBatch,
+    tasks: [
+      { task_key: "very-long-shared-prefix-implementation-task-a", files: ["a.txt"], objective: "A", constraints: "C", acceptance: "OK" },
+      { task_key: "very-long-shared-prefix-implementation-task-b", files: ["b.txt"], objective: "B", constraints: "C", acceptance: "OK" },
+    ],
+  }, tool())
+  assert.equal(out.totals.skipped, 0)
+  assert.equal(out.totals.accepted, 2)
+  const ledger = await pair.state()
+  const reqIds = ledger.sesA.tasks.filter((item) => item.key.startsWith("very-long")).map((item) => item.request)
+  assert.equal(new Set(reqIds).size, 2)
+  assert.ok(reqIds.every((id) => id.length <= 64))
+})
+
+test("pair_batch abort mid-launch produces no unhandled promise rejections", async (t) => {
+  const { pair, ctx, finish } = await fixture(t, { maxParallel: 2 })
+  const unhandled = []
+  const onUnhandled = (err) => unhandled.push(err)
+  process.on("unhandledRejection", onUnhandled)
+  t.after(() => process.off("unhandledRejection", onUnhandled))
+
+  const ac = new AbortController()
+  let launchCount = 0
+  const origModels = ctx.model.list
+  ctx.model.list = async () => {
+    launchCount++
+    if (launchCount === 2) {
+      // Abort while second task is mid-launch and first task is already inFlight
+      ac.abort()
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    return origModels()
+  }
+  ctx.session.wait = ({ sessionID }, opts) => new Promise((resolve, reject) => {
+    opts?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" })), { once: true })
+  })
+
+  await assert.rejects(
+    pair.batch({
+      tasks: [
+        { task_key: "n1", files: ["a.txt"], objective: "A", constraints: "C", acceptance: "OK" },
+        { task_key: "n2", files: ["b.txt"], objective: "B", constraints: "C", acceptance: "OK" },
+      ],
+    }, { ...tool(), signal: ac.signal }),
+    { name: "AbortError" },
+  )
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(unhandled.length, 0)
+  assert.ok(finish)
+})
+
+test("pair_quick_fix still auto-accepts when yielded to background for a user message", async (t) => {
+  const { ctx, directory, synthetics, write, finish } = await fixture(t)
+  write("41\n")
+  ctx.options.projects = {
+    [directory]: {
+      checks: { answer: [process.execPath, "-e", "process.exit(require('fs').readFileSync('answer.txt','utf8').trim()==='42'?0:1)"] },
+      checkFor: { "answer.txt": "answer" },
+      quickAccept: { "answer.txt": "answer" },
+    },
+  }
+  const pair = coordinator(ctx)
+  let releaseWorker
+  ctx.session.wait = ({ sessionID }) => new Promise((resolve) => {
+    releaseWorker = () => { write("42\n"); finish(sessionID); resolve() }
+  })
+
+  const p = pair.quick({ file: "answer.txt", task_key: "qbg", spec: "Set 42", auto_accept: true }, tool())
+  while (!releaseWorker) await new Promise((r) => setTimeout(r, 10))
+  pair.userQueued({ sessionID: "sesA", item: { type: "user" } })
+  const yielded = await p
+  assert.equal(yielded.yieldedForUser, true)
+
+  releaseWorker()
+  while (synthetics.length < 1) await new Promise((r) => setTimeout(r, 10))
+  assert.match(synthetics[0].description, /accepted/)
+  const st = await pair.status("sesA")
+  assert.equal(st.stats.accepted, 1)
+  pair.dispose()
+})
+
+test("userQueued arriving during launch() is not missed by awaitOrYield", async (t) => {
+  const { pair, ctx, synthetics, finish } = await fixture(t)
+  const origPrompt = ctx.session.prompt
+  let releaseWorker
+  ctx.session.prompt = (input) => {
+    // User sends a message while launch() is still running (before awaitOrYield starts)
+    pair.userQueued({ sessionID: "sesA", item: { type: "user" } })
+    return origPrompt(input)
+  }
+  ctx.session.wait = ({ sessionID }) => new Promise((resolve) => {
+    releaseWorker = () => { finish(sessionID); resolve() }
+  })
+
+  const yielded = await pair.run(request, tool())
+  assert.equal(yielded.yieldedForUser, true)
+  while (!releaseWorker) await new Promise((r) => setTimeout(r, 10))
+  releaseWorker()
+  while (synthetics.length < 1) await new Promise((r) => setTimeout(r, 10))
+  pair.dispose()
+})
+
+test("auto-repair preserves explicit per-task effort override", async (t) => {
+  const { pair, ctx, children, write, finish } = await fixture(t, {
+    checks: { ok: [process.execPath, "-e", "process.exit(require('fs').readFileSync('answer.txt','utf8')==='42'?0:1)"] },
+  })
+  ctx.model.list().find((m) => m.id === "worker").variants = [{ id: "high" }, { id: "max" }]
+  await pair.save({ ...await pair.prefs(), worker: "p/worker#high" })
+  const seen = []
+  let runs = 0
+  ctx.session.wait = ({ sessionID }) => {
+    seen.push(children.get(sessionID).model.variant)
+    write(++runs === 1 ? "41" : "42")
+    finish(sessionID)
+  }
+  const done = await pair.run({ ...request, checks: ["ok"], effort: "max" }, tool())
+  assert.equal(done.fixes, 1)
+  assert.deepEqual(seen, ["max", "max"])
+})
+
+test("runCheck handles ENOENT without hanging, preserves UTF-8 Cyrillic, and fails empty python-tests", async (t) => {
+  const { ctx, directory, write } = await fixture(t)
+  const missingRes = await runCheck(ctx, tool(), "missing", ["nonexistent-binary-xyz-99999"], directory)
+  assert.equal(missingRes.error, "ENOENT")
+
+  const utf8Res = await runCheck(ctx, tool(), "utf8", [
+    process.execPath, "-e", "console.error('Ошибка проверки: привет'); process.exit(1)",
+  ], directory)
+  assert.equal(utf8Res.code, 1)
+  assert.match(utf8Res.output, /Ошибка проверки: привет/)
+
+  write("x = 1\n", "test_empty.py")
+  const zeroPy = await runCheck(ctx, tool(), "python-tests", ["python", "-B", "-m", "unittest", "-q", "test_empty.py"], directory)
+  assert.notEqual(zeroPy.code, 0)
+  // Also verify our exit-0 guard for Python <3.12 where unittest exits 0 on 0 tests
+  const zeroExit0 = await runCheck(ctx, tool(), "python-tests", [
+    process.execPath, "-e", "console.error('----------------------------------------------------------------------\\nRan 0 tests in 0.000s\\n\\nOK')",
+  ], directory)
+  assert.equal(zeroExit0.code, 1)
+  assert.match(zeroExit0.output, /executed 0 tests/)
+})
+
+test("creating a sibling Python test file mid-flight does not break sameChecks on another task", async (t) => {
+  const { pair, ctx, write, finish } = await fixture(t, { python: "python", maxFixes: 0 })
+  write("def add(a, b): return a + b\n", "calc.py")
+  write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n", "test_calc.py")
+  ctx.session.wait = ({ sessionID }) => {
+    write("def add(a, b): return a + b\n", "calc.py")
+    // Another task adds a new sibling test file while this task is running
+    write("import unittest\nclass T2(unittest.TestCase):\n    def test_ok2(self): self.assertEqual(2, 2)\n", "calc_test.py")
+    finish(sessionID)
+  }
+  const done = await pair.run({ ...request, files: ["calc.py"], inputs: [] }, tool())
+  assert.equal(done.verification, "verified")
+})
+
+test("pair_verify(recover=true) recovers a blocked or failed task after direct Lead edits", async (t) => {
+  const { pair, ctx, write } = await fixture(t, {
+    checks: { answer: [process.execPath, "-e", "process.exit(require('fs').readFileSync('answer.txt','utf8')==='42'?0:1)"] },
+  })
+  const origPrompt = ctx.session.prompt
+  ctx.session.prompt = async (input) => {
+    const admission = origPrompt(input)
+    await pair.block({ ...tool(input.sessionID), agent: "pair-worker" }, "decision")
+    return admission
+  }
+  write("41")
+  const blocked = await pair.run({ ...request, checks: ["answer"] }, tool())
+  assert.equal(blocked.blocker, "decision")
+
+  // Lead edits answer.txt directly, recovers via pair_verify(recover=true), then accepts
+  write("42")
+  const recovered = await pair.finish({ task_id: blocked.id, recover: true }, tool(), true)
+  assert.equal(recovered.blocker, undefined)
+  assert.equal(recovered.verification, "verified")
+  const accepted = await pair.accept("sesA", "build", { task_id: blocked.id, revision: recovered.revision, evidence })
+  assert.equal(accepted.status, "accepted")
+})
+
+test("pair_result survives malformed session.context and marks truncated worker reports with head+tail", async (t) => {
+  const { pair, ctx, write } = await fixture(t)
+  write("42")
+  ctx.session.context = () => ({ notAnArray: true })
+  const done = await pair.run(request, tool())
+  assert.equal(done.workerReport, undefined)
+
+  ctx.session.context = () => [{
+    type: "assistant",
+    content: [{ type: "text", text: "HEAD_INFO " + "x".repeat(800) + " TAIL_CAVEAT" }],
+  }]
+  const receipt = await pair.result("sesA", { task_id: done.id }, tool())
+  assert.match(receipt.workerReport, /^HEAD_INFO/)
+  assert.match(receipt.workerReport, /truncated; call pair_result\(detail=true\)/)
+  assert.match(receipt.workerReport, /TAIL_CAVEAT$/)
+})
+
+test("per-workspace runtime queues isolate unrelated project directories", () => {
+  const dirA = mkdtempSync(join(tmpdir(), "pair-ws-a-"))
+  const dirB = mkdtempSync(join(tmpdir(), "pair-ws-b-"))
+  try {
+    const qA = getWorkspaceQueues(dirA)
+    const qB = getWorkspaceQueues(dirB)
+    assert.notEqual(qA, qB)
+    assert.equal(getWorkspaceQueues(dirA), qA)
+  } finally {
+    rmSync(dirA, { recursive: true, force: true })
+    rmSync(dirB, { recursive: true, force: true })
+  }
+})
+
+test("pair_fix throws clean PairError if the original child session was deleted", async (t) => {
+  const { pair, ctx, write } = await fixture(t)
+  write("42")
+  const done = await pair.run(request, tool())
+  const origGet = ctx.session.get
+  ctx.session.get = ({ sessionID }) => {
+    if (sessionID === done.id) throw Object.assign(new Error("gone"), { _tag: "SessionNotFoundError" })
+    return origGet({ sessionID })
+  }
+  await assert.rejects(pair.launch({ task_id: done.id, spec: "Fix it" }, tool(), true), /no longer available/)
 })

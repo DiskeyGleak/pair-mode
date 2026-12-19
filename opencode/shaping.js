@@ -28,11 +28,14 @@ export function appendResultNote(result, note) {
   return replaceResultText(result, `${text}\n${note}`)
 }
 
-export function capShellOutput(result, maxChars = 4500, head = 1200, tail = 2500) {
+export function capShellOutput(result, maxChars = 4500, head = 1200, tail = 2500, { hint } = {}) {
   const text = resultText(result)
   if (text === null || text.length <= maxChars) return result
   const omitted = text.length - head - tail
-  const trimmed = `${text.slice(0, head)}\n\n... [Pair truncated ${omitted} chars of shell output; narrow your command if more is needed] ...\n${diagnostics(text.slice(head, -tail))}\n${text.slice(-tail)}`
+  const advice = hint ?? "narrow your command if more is needed"
+  const diag = diagnostics(text.slice(head, -tail))
+  const trimmed = `${text.slice(0, head)}\n\n... [Pair truncated ${omitted} chars of shell output; ${advice}] ...\n${diag ? `${diag}\n` : ""}${text.slice(-tail)}`
+  if (trimmed.length >= text.length) return result
   return replaceResultText(result, trimmed)
 }
 
@@ -75,7 +78,7 @@ function leadPreview(tool, input, text, metadata) {
       const reduced = text.replace(/^test_\S+ [^\r\n]*\.\.\. ok\r?\n/gm, () => { count++; return "" })
       if (count) body = `[${count} passing test lines omitted]\n${reduced}`
     }
-    if (body.length > 4500) body = capShellOutput({ content: body }).content
+    if (body.length > 4500) body = capShellOutput({ content: body }, 4500, 1200, 2500, { hint: "expand with pair_output" }).content
     if (body !== text) return `${Number.isInteger(exit) ? `Exit code: ${exit}\n` : ""}${body}`
   }
   if ((tool === "grep" || tool === "glob") && text.length > 4000) {
@@ -144,7 +147,7 @@ export function dedupeReadResult(cache, sessionID, input, result, minChars = 200
   if (sessionMap.get(key) === hash) {
     return replaceResultText(result, `[Pair] Unchanged since earlier read in this session (${text.length} chars omitted; refer to prior read output).`)
   }
-  if (sessionMap.size >= MAX_READS_PER_SESSION) sessionMap.delete(sessionMap.keys().next().value)
+  if (!sessionMap.has(key) && sessionMap.size >= MAX_READS_PER_SESSION) sessionMap.delete(sessionMap.keys().next().value)
   sessionMap.set(key, hash)
   return result
 }
