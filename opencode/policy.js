@@ -56,9 +56,14 @@ export function settings(input = {}) {
   return result
 }
 
-export function isThirdPartyPath(directory, input) {
-  const candidates = [input?.filePath, input?.file_path, input?.path, input?.pattern]
-    .filter((value) => typeof value === "string" && value.trim())
+export function isThirdPartyPath(directory, input, tool) {
+  const candidates = [
+    input?.filePath,
+    input?.file_path,
+    input?.path,
+    input?.include,
+    ...(tool === "grep" ? [] : [input?.pattern]),
+  ].filter((value) => typeof value === "string" && value.trim())
   for (const raw of candidates) {
     const normalized = raw.replaceAll("\\", "/")
     const parts = normalized.split("/")
@@ -170,29 +175,6 @@ export function editInput(input) {
   }
 }
 
-// Only an exact fallback grant needs to match a single replacement. Normal
-// Lead patches can span hunks and files; OpenCode applies the patch itself.
-export function leadPatchInput(input) {
-  const lines = typeof input?.patchText === "string" ? input.patchText.trimEnd().split(/\r?\n/) : undefined
-  if (!lines || lines[0] !== "*** Begin Patch" || lines.at(-1) !== "*** End Patch" ||
-    !lines[1]?.startsWith("*** Update File: ") || !/^@@(?: |$)/.test(lines[2] ?? "")) return {}
-  const before = []
-  const after = []
-  let closed = false
-  for (const line of lines.slice(3, -1)) {
-    if (line === "*** End of File") continue
-    if (line.startsWith(" ")) {
-      closed ||= before.length > 0
-    } else if (!closed && line.startsWith("-") && !after.length) {
-      before.push(line.slice(1))
-    } else if (!closed && line.startsWith("+") && before.length) {
-      after.push(line.slice(1))
-    } else return {}
-  }
-  if (!before.length) return {}
-  return { file: lines[1].slice("*** Update File: ".length), before: before.join("\n"), after: after.join("\n") }
-}
-
 function patchFiles(input, lead) {
   if (typeof input?.patchText !== "string") return []
   const paths = []
@@ -213,8 +195,4 @@ export function leadFiles(tool, input) {
   if (tool === "patch") return patchFiles(input, true)
   if (tool === "edit" || tool === "write") return [editInput(input).file]
   return []
-}
-
-export function exactReplacement({ before, after, replaceAll }) {
-  return !replaceAll && typeof before === "string" && before.length > 0 && typeof after === "string" && before !== after
 }

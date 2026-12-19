@@ -65,6 +65,8 @@ module.exports = plugin.defineWindow((ctx) => {
   let currentStatus = null // { sessionId, directory, view }
   let statusBusy = false
   let statusPending = false
+  let statusQueued = false
+  let statusQueuedAlert = false
   let statusGeneration = 0
   let pollTimer = null
   let disposed = false
@@ -72,16 +74,19 @@ module.exports = plugin.defineWindow((ctx) => {
   // Settings page state
   let settingsSession = null
   let settingsLoadedKey = null
+  let settingsGeneration = 0
   let configuration = null
   let draft = null
   let settingsLoading = false
   let settingsSaving = false
+  let queuedWorkerOverride = undefined
   let settingsError = ""
   let settingsPrompts = null
   let settingsPromptRole = "lead"
 
   // Prompt dialog state
   let dialogSession = null
+  let dialogGeneration = 0
   let dialogPrompts = null
   let dialogLoading = false
   let dialogError = ""
@@ -220,7 +225,12 @@ module.exports = plugin.defineWindow((ctx) => {
       schedulePoll()
       return
     }
-    if (statusBusy || disposed || statusPending) return
+    if (disposed) return
+    if (statusBusy || statusPending) {
+      statusQueued = true
+      statusQueuedAlert = statusQueuedAlert || alert
+      return
+    }
     const rev = statusGeneration
     statusBusy = true
     try {
@@ -233,7 +243,14 @@ module.exports = plugin.defineWindow((ctx) => {
       if (alert && !disposed) Toast.Error(t("error"), failure(error))
     } finally {
       statusBusy = false
-      schedulePoll()
+      if (!disposed && statusQueued) {
+        const nextAlert = statusQueuedAlert
+        statusQueued = false
+        statusQueuedAlert = false
+        void refreshStatus(nextAlert)
+      } else {
+        schedulePoll()
+      }
     }
   }
 
@@ -256,18 +273,27 @@ module.exports = plugin.defineWindow((ctx) => {
     statusPending = true
     statusGeneration += 1
     notify()
+    let succeeded = false
     try {
       const view = await callRpc("setEnabled", { sessionID: session.id, enabled }, session)
       const routed = Sessions.Routed()
       if (routed && routed.id === session.id) {
         currentStatus = { sessionId: session.id, directory: session.directory, view }
       }
+      succeeded = true
     } catch (error) {
       Toast.Error(t("error"), failure(error))
     } finally {
       statusPending = false
       notify()
-      void refreshStatus(false)
+      if (!disposed && (!succeeded || statusQueued)) {
+        const nextAlert = statusQueuedAlert
+        statusQueued = false
+        statusQueuedAlert = false
+        void refreshStatus(nextAlert)
+      } else {
+        schedulePoll()
+      }
     }
   }
 
@@ -275,6 +301,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const session = activeSession(explicitSession || settingsSession)
     settingsSession = session
     settingsLoadedKey = sessionKey(session)
+    const gen = ++settingsGeneration
     settingsLoading = true
     settingsError = ""
     notify()
@@ -284,24 +311,45 @@ module.exports = plugin.defineWindow((ctx) => {
         callRpc("settings", {}, session),
         callRpc("prompts", promptInput, session),
       ])
+      if (disposed || gen !== settingsGeneration) return
       configuration = cfg
       settingsPrompts = prompts
       draft = null
       syncEditorsFrom(cfg)
     } catch (error) {
+      if (disposed || gen !== settingsGeneration) return
       settingsError = failure(error)
     } finally {
-      settingsLoading = false
-      notify()
+      if (gen === settingsGeneration) {
+        settingsLoading = false
+        notify()
+      }
     }
   }
 
   async function saveSettings(workerOverride) {
-    if (settingsSaving || settingsLoading) return
-    const source = workerOverride ? configuration : currentFields()
+    const hasWorkerOverride = workerOverride !== undefined
+    if (settingsLoading) return
+    if (settingsSaving) {
+      if (hasWorkerOverride) queuedWorkerOverride = workerOverride
+      return
+    }
+    const source = hasWorkerOverride ? configuration : currentFields()
     if (!source) return
-    const { models, directory, mode: _legacyMode, adaptiveEffort: _legacyEffort, ...payload } = source
-    if (workerOverride) payload.worker = workerOverride
+    const { models, directory } = source
+    // Construct an explicit allowlist matching rpc.js save schema (additionalProperties: false).
+    const payload = {
+      revision: source.revision,
+      defaultReview: source.defaultReview ?? "lead",
+      lead: source.lead ?? "",
+      worker: hasWorkerOverride ? workerOverride : (source.worker ?? ""),
+      reviewer: source.reviewer ?? "",
+      leadNote: source.leadNote ?? "",
+      workerNote: source.workerNote ?? "",
+      maxParallel: source.maxParallel,
+      maxAttempts: source.maxAttempts,
+      maxFixes: source.maxFixes,
+    }
     const session = activeSession(settingsSession)
     settingsSaving = true
     settingsError = ""
@@ -309,38 +357,55 @@ module.exports = plugin.defineWindow((ctx) => {
     try {
       const saved = await callRpc("save", payload, session)
       configuration = { ...saved, models, directory }
-      if (workerOverride && draft) {
+      if (hasWorkerOverride && draft) {
         draft = { ...draft, worker: saved.worker, revision: saved.revision }
       } else {
         draft = null
         syncEditorsFrom(configuration)
       }
-      const promptInput = session?.id ? { sessionID: session.id } : {}
-      settingsPrompts = await callRpc("prompts", promptInput, session)
-      Toast.Success(workerOverride ? `${t("workerSaved")}: ${saved.worker}` : t("saved"))
+      Toast.Success(hasWorkerOverride ? `${t("workerSaved")}: ${saved.worker}` : t("saved"))
       void refreshStatus(true)
+      try {
+        const promptInput = session?.id ? { sessionID: session.id } : {}
+        settingsPrompts = await callRpc("prompts", promptInput, session)
+      } catch (promptError) {
+        settingsError = failure(promptError)
+      }
     } catch (error) {
       settingsError = failure(error)
     } finally {
       settingsSaving = false
       notify()
+      if (!disposed && queuedWorkerOverride !== undefined) {
+        const nextWorker = queuedWorkerOverride
+        queuedWorkerOverride = undefined
+        if (nextWorker !== configuration?.worker) {
+          void saveSettings(nextWorker)
+        }
+      }
     }
   }
 
   async function loadDialogPrompts(explicitSession) {
     const session = activeSession(explicitSession || dialogSession)
     dialogSession = session
+    const gen = ++dialogGeneration
     dialogLoading = true
     dialogError = ""
     notify()
     try {
       const input = session?.id ? { sessionID: session.id } : {}
-      dialogPrompts = await callRpc("prompts", input, session)
+      const result = await callRpc("prompts", input, session)
+      if (disposed || gen !== dialogGeneration) return
+      dialogPrompts = result
     } catch (error) {
+      if (disposed || gen !== dialogGeneration) return
       dialogError = failure(error)
     } finally {
-      dialogLoading = false
-      notify()
+      if (gen === dialogGeneration) {
+        dialogLoading = false
+        notify()
+      }
     }
   }
 
