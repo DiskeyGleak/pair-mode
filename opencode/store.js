@@ -1,9 +1,13 @@
 import { createHash } from "node:crypto"
-import { boundedSet, ledgerKey } from "./ledger.js"
+import { boundedSet, ledgerKey, sameDirectory, workspaceKey } from "./ledger.js"
 
-export const sessionsIndexKey = "sessions-index-v2"
+const legacyGlobalIndexKey = "sessions-index-v2"
+const legacyContextKeyFor = (hash) => `context-v1:${hash}`
+
+export const workspaceTag = (directory) => createHash("sha256").update(workspaceKey(directory), "utf8").digest("hex").slice(0, 16)
+export const sessionsIndexKeyFor = (directory) => `sessions-index-v2:${workspaceTag(directory)}`
 export const sessionKeyFor = (rootID) => `session-v1:${rootID}`
-export const contextKeyFor = (hash) => `context-v1:${hash}`
+export const contextKeyFor = (directory, hash) => `context-v1:${workspaceTag(directory)}:${hash}`
 
 const MAX_CONTEXT_CACHE = 64
 const hashText = (text) => createHash("sha256").update(text, "utf8").digest("hex")
@@ -12,7 +16,21 @@ function isLegacyLedger(value) {
   return !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0
 }
 
+function belongsToWorkspace(root, directory, { allowUndirected = false } = {}) {
+  if (!root || typeof root !== "object") return false
+  if (typeof root.directory === "string" && root.directory) {
+    return sameDirectory(root.directory, directory)
+  }
+  const taskDirs = (root.tasks ?? []).map((task) => task?.directory).filter((dir) => typeof dir === "string" && dir)
+  if (taskDirs.length) return taskDirs.some((dir) => sameDirectory(dir, directory))
+  return allowUndirected
+}
+
 export function createLedgerStore(ctx, rt) {
+  const directory = ctx.location.directory
+  const indexKey = sessionsIndexKeyFor(directory)
+  const ctxKey = (hash) => contextKeyFor(directory, hash)
+
   let cache = null // { [rootID]: rootRecord }
   let index = null // { version: 2, roots: string[], contextHashes: string[] }
   let localEpoch = -1
@@ -23,9 +41,10 @@ export function createLedgerStore(ctx, rt) {
     if (!text) return null
     const hash = hashText(text)
     if (!contextCache.has(hash)) {
-      const existing = await ctx.storage.get(contextKeyFor(hash))
+      const key = ctxKey(hash)
+      const existing = await ctx.storage.get(key)
       if (existing !== text) {
-        await ctx.storage.set(contextKeyFor(hash), text)
+        await ctx.storage.set(key, text)
       }
       boundedSet(contextCache, hash, text, MAX_CONTEXT_CACHE)
     }
@@ -46,8 +65,9 @@ export function createLedgerStore(ctx, rt) {
   }
 
   async function removeStorageKey(key) {
-    if (typeof ctx.storage.delete === "function") await ctx.storage.delete(key)
-    else await ctx.storage.set(key, null)
+    if (typeof ctx.storage.remove === "function") await ctx.storage.remove(key)
+    else if (typeof ctx.storage.delete === "function") await ctx.storage.delete(key)
+    else await ctx.storage.set(key, {})
   }
 
   function referencedHashes(ledger) {
@@ -60,16 +80,40 @@ export function createLedgerStore(ctx, rt) {
     return used
   }
 
+  async function scanOrphanedSessions(loaded) {
+    if (typeof ctx.storage.scan !== "function") return false
+    let adopted = false
+    let after
+    for (let page = 0; page < 32; page++) {
+      const res = await ctx.storage.scan({ prefix: "session-v1:", ...(after ? { after } : {}), limit: 100 })
+      for (const entry of res?.entries ?? []) {
+        if (!entry?.key?.startsWith("session-v1:")) continue
+        const rootID = entry.key.slice("session-v1:".length)
+        if (!rootID || loaded[rootID]) continue
+        if (belongsToWorkspace(entry.value, directory, { allowUndirected: false })) {
+          loaded[rootID] = entry.value
+          adopted = true
+        }
+      }
+      if (!res?.next || res.next === after) break
+      after = res.next
+    }
+    return adopted
+  }
+
   async function loadFresh() {
     const epochBefore = rt.ws.storageEpoch
-    const [storedIndex, legacy] = await Promise.all([
-      ctx.storage.get(sessionsIndexKey),
-      localEpoch === -1 ? ctx.storage.get(ledgerKey) : null,
+    const isCold = localEpoch === -1
+    const [storedIndex, legacyGlobalIndex, legacy] = await Promise.all([
+      ctx.storage.get(indexKey),
+      isCold ? ctx.storage.get(legacyGlobalIndexKey) : null,
+      isCold ? ctx.storage.get(ledgerKey) : null,
     ])
 
     const rootsList = Array.isArray(storedIndex?.roots) ? [...new Set(storedIndex.roots)] : []
     const storedHashes = new Set(Array.isArray(storedIndex?.contextHashes) ? storedIndex.contextHashes : [])
     const loaded = {}
+    let indexDirty = false
 
     if (rootsList.length) {
       const records = await Promise.all(rootsList.map((id) => ctx.storage.get(sessionKeyFor(id))))
@@ -78,29 +122,62 @@ export function createLedgerStore(ctx, rt) {
       }
     }
 
+    // Adopt any roots belonging to this workspace from the previous un-namespaced global v2 index.
+    if (Array.isArray(legacyGlobalIndex?.roots) && legacyGlobalIndex.roots.length) {
+      const candidates = legacyGlobalIndex.roots.filter((id) => id && !loaded[id])
+      if (candidates.length) {
+        const records = await Promise.all(candidates.map((id) => ctx.storage.get(sessionKeyFor(id))))
+        for (let i = 0; i < candidates.length; i++) {
+          const rec = records[i]
+          if (rec && belongsToWorkspace(rec, directory, { allowUndirected: false })) {
+            loaded[candidates[i]] = rec
+            indexDirty = true
+          }
+        }
+      }
+    }
+
+    // Recover orphaned per-session records via ctx.storage.scan() when available.
+    if (isCold && await scanOrphanedSessions(loaded)) {
+      indexDirty = true
+    }
+
+    // Migrate legacy monolithic sessions-v1 entries belonging to this workspace.
     if (isLegacyLedger(legacy)) {
-      const migratedRoots = Object.keys(legacy)
-      for (const rootID of migratedRoots) {
-        const root = structuredClone(legacy[rootID])
+      const remaining = {}
+      let migratedAny = false
+      for (const [rootID, rawRoot] of Object.entries(legacy)) {
+        if (!belongsToWorkspace(rawRoot, directory, { allowUndirected: true })) {
+          remaining[rootID] = rawRoot
+          continue
+        }
+        const root = structuredClone(rawRoot)
+        root.directory = directory
         await extractInlineContexts(root, storedHashes)
         loaded[rootID] = root
         await ctx.storage.set(sessionKeyFor(rootID), root)
+        migratedAny = true
+        indexDirty = true
       }
-      const nextRoots = [...new Set([...Object.keys(loaded)])]
-      const nextHashes = [...referencedHashes(loaded)]
-      const nextIndex = { version: 2, roots: nextRoots, contextHashes: nextHashes }
-      await ctx.storage.set(sessionsIndexKey, nextIndex)
-      await removeStorageKey(ledgerKey)
+      if (migratedAny) {
+        if (Object.keys(remaining).length) await ctx.storage.set(ledgerKey, remaining)
+        else await removeStorageKey(ledgerKey)
+      }
+    }
+
+    const nextRoots = Object.keys(loaded)
+    const nextHashes = [...new Set([...storedHashes, ...referencedHashes(loaded)])]
+    const nextIndex = { version: 2, roots: nextRoots, contextHashes: nextHashes }
+    if (indexDirty) {
+      await ctx.storage.set(indexKey, nextIndex)
       rt.ws.storageEpoch++
-      cache = loaded
-      index = nextIndex
       localEpoch = rt.ws.storageEpoch
-      return cache
+    } else {
+      localEpoch = epochBefore
     }
 
     cache = loaded
-    index = { version: 2, roots: Object.keys(loaded), contextHashes: [...storedHashes] }
-    localEpoch = epochBefore
+    index = nextIndex
     return cache
   }
 
@@ -133,7 +210,7 @@ export function createLedgerStore(ctx, rt) {
     const hash = task.projectContextHash
     if (!hash) return ""
     if (contextCache.has(hash)) return contextCache.get(hash)
-    const stored = await ctx.storage.get(contextKeyFor(hash))
+    const stored = (await ctx.storage.get(ctxKey(hash))) ?? (await ctx.storage.get(legacyContextKeyFor(hash)))
     if (typeof stored === "string" && stored) {
       boundedSet(contextCache, hash, stored, MAX_CONTEXT_CACHE)
       return stored
@@ -141,17 +218,33 @@ export function createLedgerStore(ctx, rt) {
     return ""
   }
 
-  // Serialized transactional mutation: writes ONLY the touched per-session shard(s)
-  // and updates the tiny index only when the root set or context hashes change.
-  // If `fn` returns early without calling `touch(rootID)`, no storage writes occur.
-  async function mutate(fn) {
+  // Serialized copy-on-write mutation: clones ONLY the root(s) being modified,
+  // writes ONLY the touched per-session shard(s), and updates ONLY this
+  // workspace's index and context blobs.
+  async function mutate(fn, hintRootIDs) {
     return rt.serial(async () => {
       const current = await ensureLoaded()
-      const working = structuredClone(current)
+      const working = { ...current }
+      const cloned = new Set()
       const touched = new Set()
-      const touch = (rootID) => { if (rootID) touched.add(rootID) }
 
-      const result = await fn(working, touch)
+      const cloneRoot = (rootID) => {
+        if (!rootID || cloned.has(rootID)) return
+        if (working[rootID]) working[rootID] = structuredClone(working[rootID])
+        cloned.add(rootID)
+      }
+      if (typeof hintRootIDs === "string") cloneRoot(hintRootIDs)
+      else if (Array.isArray(hintRootIDs)) for (const id of hintRootIDs) cloneRoot(id)
+
+      const touch = (rootID) => { if (rootID) touched.add(rootID) }
+      const draft = (rootID) => {
+        if (!rootID) return undefined
+        cloneRoot(rootID)
+        touched.add(rootID)
+        return working[rootID]
+      }
+
+      const result = await fn(working, touch, draft)
       if (!touched.size) return result
 
       const dirtyRoots = [...touched]
@@ -159,6 +252,7 @@ export function createLedgerStore(ctx, rt) {
       for (const rootID of dirtyRoots) {
         const root = working[rootID]
         if (!root) continue
+        root.directory = directory
         await extractInlineContexts(root, knownHashes)
         await ctx.storage.set(sessionKeyFor(rootID), root)
       }
@@ -168,7 +262,7 @@ export function createLedgerStore(ctx, rt) {
       const orphaned = [...knownHashes].filter((hash) => !usedHashes.has(hash))
       for (const hash of orphaned) {
         contextCache.delete(hash)
-        await removeStorageKey(contextKeyFor(hash))
+        await removeStorageKey(ctxKey(hash))
       }
 
       const nextHashes = [...usedHashes]
@@ -180,7 +274,7 @@ export function createLedgerStore(ctx, rt) {
 
       if (indexChanged) {
         const nextIndex = { version: 2, roots: nextRoots, contextHashes: nextHashes }
-        await ctx.storage.set(sessionsIndexKey, nextIndex)
+        await ctx.storage.set(indexKey, nextIndex)
         index = nextIndex
       }
 

@@ -118,6 +118,25 @@ export function invalidatePeerReview(task) {
   delete task.reviewID
 }
 
+export function markTaskQueued(task) {
+  task.created = true
+  task.status = "queued"
+}
+
+export function markTaskAccepted(task, { automatic, evidence }) {
+  task.status = "accepted"
+  task.acceptedAt = Date.now()
+  task.automatic = automatic
+  task.evidence = evidence
+}
+
+export function markTaskVerified(task, { revision, outputRevision, needsReview, outcome, results }) {
+  task.revision = revision
+  task.outputRevision = outputRevision
+  task.needsReview = needsReview
+  task.verification = { state: outcome, results }
+}
+
 export function resetTaskForFix(task, { previousIdle, route, review, fromAuto, effort }) {
   task.previousIdle = previousIdle
   task.route = route
@@ -136,6 +155,7 @@ export function resetTaskForFix(task, { previousIdle, route, review, fromAuto, e
   delete task.outputRevision
   delete task.verification
   delete task.blocker
+  delete task.workerReport
   invalidatePeerReview(task)
   delete task.delivered
 }
@@ -205,7 +225,39 @@ export function workerUsage(tasks) {
 
 export function formatChecks(results) {
   if (!results?.length) return "none"
-  return results.map(({ name, code }) => `${name}=${code === 0 ? "pass" : `exit(${code})`}`).join(", ")
+  return results.map(({ name, code, skipped, error }) =>
+    `${name}=${skipped ? "skipped" : error || (code === 0 ? "pass" : `exit(${code})`)}`).join(", ")
+}
+
+export function extractAssistantText(messages) {
+  if (!Array.isArray(messages)) return ""
+  const last = messages.findLast((message) => message?.type === "assistant" || message?.type === "user")
+  if (last?.type !== "assistant") return ""
+  if (typeof last.content === "string") return last.content
+  if (Array.isArray(last.content)) {
+    return last.content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n")
+  }
+  return ""
+}
+
+export async function readWorkerReport(ctx, sessionID) {
+  if (!ctx.session?.context) return ""
+  try {
+    const raw = extractAssistantText(data(await ctx.session.context({ sessionID })))
+    return formatWorkerReport(raw, true)
+  } catch {
+    return ""
+  }
+}
+
+export function formatWorkerReport(text, detail) {
+  if (!text) return ""
+  const max = detail ? 2400 : 500
+  if (text.length <= max) return text
+  const note = detail ? "\n… [truncated]\n" : "\n… [truncated; call pair_result(detail=true)]\n"
+  const head = Math.floor((max - note.length) * 0.65)
+  const tail = max - note.length - head
+  return `${text.slice(0, head)}${note}${text.slice(-tail)}`
 }
 
 export function formatReviewDelta(delta) {
@@ -246,23 +298,4 @@ export async function readProjectContext(directory) {
   }
 }
 
-const docOnlyExt = /\.(?:md|mdx|txt|rst|json|toml|ya?ml|ini|cfg|conf|env\.example|gitignore|gitattributes|editorconfig|csv)$/i
-export function isDocOnlyChange(files) {
-  return files.length > 0 && files.every((item) => {
-    const name = typeof item === "string" ? item : item?.file
-    return typeof name === "string" && (docOnlyExt.test(name) || name === projectContextRelPath)
-  })
-}
-
-export function hasActualChange(receipt) {
-  const files = receipt.changes?.files
-  if (!Array.isArray(files) || !files.length) return false
-  return files.some((f) => f.unavailable || f.created || f.deleted || (f.added ?? 0) > 0 || (f.removed ?? 0) > 0)
-}
-
-export function hasBehavioralCheck(receipt) {
-  if (receipt.verification !== "verified") return false
-  const executed = (receipt.results ?? []).map((item) => item.name)
-  const names = executed.length ? executed : (receipt.checks ?? [])
-  return names.some((name) => name !== "python-syntax")
-}
+export { hasActualChange, hasBehavioralCheck, isDocOnlyChange } from "./acceptance.js"

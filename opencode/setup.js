@@ -195,14 +195,12 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
 
   await ctx.tool.hook("execute.after", async (event) => {
     if (event.status !== "completed" || !event.result) return
-    if (event.tool === "pair_batch" || event.tool === "pair_accept") {
-      // Never interrupt an incomplete/yielded batch. Queue a checkpoint at
-      // a clean milestone even if the Lead has more work before going idle.
+    // Keep the original request and batch evidence together for the Lead's
+    // next turn. Automatic compaction can wait for acceptance or idle.
+    if (event.tool === "pair_accept") {
       let report
       try { report = JSON.parse(resultText(event.result)) } catch { return }
-      if (report?.contextHint && (event.tool === "pair_accept" || report.ok === true)) {
-        await pair.maybeCompactLead(event.sessionID)
-      }
+      if (report?.contextHint) await pair.maybeCompactLead(event.sessionID)
       return
     }
     if (event.agent === workerAgent) {
@@ -258,7 +256,7 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
     if (ledger[event.sessionID]?.enabled && Array.isArray(event.system)) {
       event.system.push({
         type: "text",
-        text: "Pair Mode compaction: preserve architectural decisions, current milestone stage, accepted tasks, remaining open issues/blockers, verification/test results, and explicit user requirements.",
+        text: "Pair Mode compaction: preserve explicit user requirements, architecture, milestone stage, pending Lead reviews, task IDs, Worker caveats, verification results and blockers. Task acceptance alone never implies milestone acceptance.",
       })
     }
   })
@@ -275,10 +273,10 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
     const effort = { type: "string", enum: ["auto", "low", "medium", "high", "max"] }
     const request_id = { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" }
     const task_key = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,47}$" }
-    registerTool(editor, "pair_verdict", "Submit one independent verdict concisely (target <1200 chars, max 2500). Cite evidence and a reproducer for any defect.", object({
+    registerTool(editor, "pair_verdict", `Submit one independent verdict (target <1200 chars, max ${reviewVerdictMax}). Cite evidence and a reproducer for any defect.`, object({
       state: { type: "string", enum: ["pass", "changes", "blocked"] }, report: { type: "string", maxLength: reviewVerdictMax },
     }), (input, tool) => pair.verdict(tool, input))
-    registerTool(editor, "pair_block", "Stop automatic fixes when a scope, decision or environment issue needs the Lead.", object({
+    registerTool(editor, "pair_block", "Stop work when you need more writable files (scope), a Lead decision, or an environment fix. Explain the blocker in your final message.", object({
       reason: { type: "string", enum: ["scope", "decision", "environment"] },
     }), (input, tool) => pair.block(tool, input.reason))
     const batchTask = object({
@@ -296,14 +294,14 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
       pair.assertLead(ledger[tool.sessionID], root, tool.agent)
       return outputs.expand(tool.sessionID, input)
     })
-    registerTool(editor, "pair_batch", "Run 1–12 tasks with after dependencies. Supply shared interfaces once for coupled modules. integration_checks runs named project suites once after all nodes succeed. Check ok and integration separately from individual acceptance.", object({
+    registerTool(editor, "pair_batch", "Run 1–12 tasks with after dependencies, shared interfaces and focused checks. batch_id sets request IDs for replay. integration_checks takes registered project suites only. Review the combined result even when ok=true.", object({
       batch_id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,32}$" },
       interfaces: string, integration_checks: checks,
       auto_accept: { type: "boolean" },
       stop_on_failure: { type: "boolean" },
       tasks: { type: "array", items: batchTask, minItems: 1, maxItems: 12 },
     }, ["tasks"]), (input, tool) => pair.batch(input, tool))
-    registerTool(editor, "pair_run", "Implement, check, review and repair one contract. Default review is Lead review (lowest cost); set review=independent only for high-risk or large unfamiliar changes. Pass continue_from (prior task_id) to reuse a warm worker on sequential tasks touching the same files.", object({
+    registerTool(editor, "pair_run", "Run one contract with configured checks, repairs and review. Reuse request_id only to retrieve the same contract. Pass continue_from (prior task_id) to request a warm Worker for a new task.", object({
       request_id, task_key, files, inputs: files, objective: string, constraints: string, acceptance: string, checks, review, effort, continue_from: string,
     }, ["request_id", "task_key", "files", "objective", "constraints", "acceptance"]), (input, tool) => pair.run(input, tool))
     registerTool(editor, "pair_quick_fix", "One known low-risk change on one file. Request auto_accept only for a trivial change with an operator-approved behavioral check.", object({
@@ -312,23 +310,23 @@ export async function setupPlugin(ctx, { ToolError, Pair }) {
     registerTool(editor, "pair_delegate", "Start an independent file-scoped worker asynchronously. Join using pair_wait (use any=true to wake as soon as the first parallel worker finishes).", object({
       task_key, files, spec: string, request_id, inputs: files, checks, review, effort, continue_from: string,
     }, ["task_key", "files", "spec"]), (input, tool) => pair.launch(input, tool, false))
-    registerTool(editor, "pair_fix", "Send a narrower fix brief to the same worker only if fixesLeft > 0. For tiny tweaks, edit directly and use pair_accept(verify=true).", object({
+    registerTool(editor, "pair_fix", "Resume a finished, unaccepted Worker with fixesLeft > 0. Give the failing case and a narrow correction within the original scope. Join with pair_wait.", object({
       task_id: string, spec: string, review, effort,
     }, ["task_id", "spec"]), (input, tool) => pair.launch(input, tool, true))
-    registerTool(editor, "pair_wait", "Join one task, all new tasks, or the first finished task (any=true, keeps Lead prompt cache warm during parallel runs). Runs checks, bounded repairs, optional independent review, and returns diffs.",
+    registerTool(editor, "pair_wait", "Join one task, all new tasks, or the first finished tasks (any=true). Run checks, bounded repairs and optional independent review; return receipts.",
       object({ task_id: string, any: { type: "boolean" } }, []), (input, tool) => pair.join(input, tool))
     registerTool(editor, "pair_status", "Show slots and outstanding tasks. detail adds usage, metrics and history.",
       object({ detail: { type: "boolean" } }, []), (input, tool) => input.detail ? pair.status(tool.sessionID) : pair.compact(tool.sessionID))
-    registerTool(editor, "pair_result", "Get a current receipt by task_id or request_id. detail expands the diff, inputs, timing and review evidence.",
+    registerTool(editor, "pair_result", "Get a receipt by task_id or request_id. detail expands the diff, report, inputs, timing and evidence. Accepted diffs show the accepted version; stale means the workspace or checks changed.",
       object({ task_id: string, request_id, detail: { type: "boolean" } }, []), (input, tool) => pair.result(tool.sessionID, input, tool))
-    registerTool(editor, "pair_verify", "Refresh stale checks, recover a failed/interrupted/blocked task after Lead edits (recover=true), or pass review='independent' to escalate a completed Lead-reviewed task to an independent reviewer on demand.",
+    registerTool(editor, "pair_verify", "Recheck an unaccepted task without automatic repairs. Use recover=true after resolving a failure, interruption or blocker. Pass review='independent' to request a reviewer.",
       object({
         task_id: string, brief: string, review: { type: "string", enum: ["independent"] }, recover: { type: "boolean" },
       }, ["task_id"]), (input, tool) => pair.finish(input, tool, true))
     const acceptItem = object({
       task_id: string, revision: string, evidence: string, verify: { type: "boolean" },
     }, ["task_id"])
-    registerTool(editor, "pair_accept", "Record Lead acceptance for one task (task_id + evidence) or multiple tasks at once (tasks array). Set verify=true to re-run configured checks and accept in one step after a direct Lead tweak.",
+    registerTool(editor, "pair_accept", "Accept one task awaiting review or several via tasks. Supply task_id, evidence and the reviewed revision for each. After a direct edit, verify=true can rerun checks in place of supplying revision.",
       object({
         task_id: string, revision: string, evidence: string, verify: { type: "boolean" },
         tasks: { type: "array", items: acceptItem, minItems: 1, maxItems: 16 },

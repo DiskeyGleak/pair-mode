@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
 import { open } from "node:fs/promises"
+import { boundedSet } from "./ledger.js"
 import { fileScope } from "./policy.js"
 
 // Keep pre-task text out of the durable ledger. Losing the cache must never
@@ -60,24 +61,37 @@ async function snapshot(task) {
 }
 
 export async function capture(task, spec) {
-  const before = await snapshot(task)
-  if (!snapshots.has(task.id) && snapshots.size >= 32) snapshots.delete(snapshots.keys().next().value)
-  snapshots.set(task.id, { before, reviewed: null, spec })
+  boundedSet(snapshots, task.id, { before: await snapshot(task), reviewed: null, spec }, 32)
 }
 
-export async function captureReview(task) {
-  const reviewed = await snapshot(task)
+export function commitReviewSnapshot(task, reviewed) {
+  if (!reviewed) return
   const existing = snapshots.get(task.id)
   if (existing) {
     existing.reviewed = reviewed
   } else {
-    if (snapshots.size >= 32) snapshots.delete(snapshots.keys().next().value)
-    snapshots.set(task.id, { before: null, reviewed, spec: task.spec })
+    boundedSet(snapshots, task.id, { before: null, reviewed, spec: task.spec }, 32)
   }
+}
+
+export async function captureReview(task) {
+  commitReviewSnapshot(task, await snapshot(task))
 }
 
 export const forget = (id) => snapshots.delete(id)
 export const originalBrief = (id) => snapshots.get(id)?.spec
+const reviewedContents = (task, base) =>
+  base?.latest && base.latest.revision === task.revision ? base.latest.contents : undefined
+
+// Keep only the two sides of the reviewed diff in the bounded memory cache.
+// A later writer (including a warm continuation) must not change this receipt.
+export function commitAcceptedSnapshot(task) {
+  const base = snapshots.get(task.id)
+  // Refresh its position so older, unaccepted receipts cannot displace the
+  // first task of a batch as soon as the second task starts.
+  forget(task.id)
+  if (reviewedContents(task, base)) snapshots.set(task.id, { before: base.before, latest: base.latest })
+}
 
 export async function requiresReview(task) {
   if (task.needsReview || task.review === "independent") return true
@@ -148,12 +162,10 @@ const range = (start, length) => `${length ? start + 1 : start},${length}`
 const show = (prefix, items) => items.map((line) => prefix + line +
   (line.endsWith("\n") ? "" : "\n\\ No newline at end of file\n")).join("")
 
-async function diffAgainst(task, baseline, limit = 3000) {
-  if (!baseline) return { unavailable: true }
-  const current = await snapshot(task)
+function diffAgainst(names, baseline, current, limit) {
   const files = []
   let diff = "", truncated = false
-  for (const [i, file] of task.files.entries()) {
+  for (const [i, file] of names.entries()) {
     const oldEntry = baseline[i], nowEntry = current[i]
     if (!oldEntry || !nowEntry || oldEntry.kind === "unknown" || nowEntry.kind === "unknown") {
       files.push({ file, unavailable: true })
@@ -214,11 +226,26 @@ async function diffAgainst(task, baseline, limit = 3000) {
   return { files, diff, truncated }
 }
 
+function matchesVerifiedFiles(task, contents) {
+  return task.fileHashes && contents.every((entry, i) => {
+    const expected = task.fileHashes[task.paths[i]]
+    if (entry.kind === "absent") return expected === null
+    if (entry.kind === "opaque") return entry.hash === expected
+    return entry.kind === "text" && createHash("sha256").update(entry.text).digest("hex") === expected
+  })
+}
+
 export async function changes(task, limit = 3000) {
   const base = snapshots.get(task.id)
   if (!base?.before) return { unavailable: true }
-  const result = await diffAgainst(task, base.before, limit)
-  if (result.unavailable) return result
+  const current = task.status === "accepted" ? reviewedContents(task, base) : await snapshot(task)
+  if (!current) return { unavailable: true }
+  // pair_result can also be requested on a stale workspace. Only retain bytes
+  // matching this receipt's hashes, never whatever happens to be on disk later.
+  if (task.status === "review" && task.revision && !reviewedContents(task, base) && matchesVerifiedFiles(task, current)) {
+    base.latest = { revision: task.revision, contents: current }
+  }
+  const result = diffAgainst(task.files, base.before, current, limit)
   return {
     files: result.files.map(({ file, added, removed, created, deleted, unavailable }) =>
       unavailable
@@ -229,23 +256,45 @@ export async function changes(task, limit = 3000) {
   }
 }
 
+// Tasks are in launch order. Compare each physical path once, from its first
+// baseline to its last reviewed version, even when the batch is replayed.
+export function combinedChanges(tasks, limit = 4000) {
+  const paths = new Map()
+  for (const task of tasks) {
+    const base = snapshots.get(task.id)
+    const current = reviewedContents(task, base)
+    for (const [i, path] of task.paths.entries()) {
+      if (!paths.has(path)) paths.set(path, { file: task.files[i], before: base?.before?.[i] })
+      paths.get(path).after = current?.[i]
+    }
+  }
+  const entries = [...paths.values()]
+  return diffAgainst(entries.map((e) => e.file), entries.map((e) => e.before), entries.map((e) => e.after), limit)
+}
+
 export async function reviewDelta(task, incremental = false, inlineLimit = 4000) {
   const base = snapshots.get(task.id)
   const baseline = incremental && base?.reviewed ? base.reviewed : base?.before
-  const delta = await diffAgainst(task, baseline, inlineLimit)
-  if (delta.unavailable) return { mode: "unavailable", incremental: false, files: task.files }
+  const current = await snapshot(task)
+  if (!baseline) {
+    return { mode: "unavailable", incremental: false, files: task.files, snapshot: current }
+  }
+  const delta = diffAgainst(task.files, baseline, current, inlineLimit)
+  const hasUnavailable = delta.files.some((item) => item.unavailable)
   const largeNewFile = delta.files.some((item) => item.created && item.added > 120)
-  if (!delta.truncated && !largeNewFile && delta.diff.length <= inlineLimit) {
+  if (!delta.truncated && !largeNewFile && !hasUnavailable && delta.diff.length <= inlineLimit) {
     return {
       mode: "inline",
       incremental: !!(incremental && base?.reviewed),
       files: delta.files,
       diff: delta.diff,
+      snapshot: current,
     }
   }
   return {
     mode: "stat",
     incremental: !!(incremental && base?.reviewed),
     files: delta.files,
+    snapshot: current,
   }
 }

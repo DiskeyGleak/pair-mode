@@ -9,6 +9,7 @@ import {
   boundedSet, busy, claimed, data, getRuntime, getWorkspaceQueues, readProjectContext,
   reserved, routeName, sameDirectory, sessionOf, summary, usage, workerFor, workerUsage,
 } from "./ledger.js"
+import { evaluateQuickAcceptance } from "./acceptance.js"
 import { createLedgerStore } from "./store.js"
 import { createYieldManager } from "./yield.js"
 import { createRunner } from "./runner.js"
@@ -22,7 +23,10 @@ export function coordinator(ctx) {
   const store = createLedgerStore(ctx, rt)
   const project = Object.entries(ctx.options?.projects ?? {}).find(([path]) => sameDirectory(path, ctx.location.directory))?.[1]
   const catalog = commands({ ...ctx.options, ...project, checks: { ...ctx.options?.checks, ...project?.checks } })
-  const vector = (task, name, opts) => checkVector(name, catalog, task.files, task.directory, { ...opts, checks: task.checks })
+  const vector = (task, name, opts) => {
+    const files = name === "python-tests" && task.testInputs ? [...task.files, ...task.testInputs] : task.files
+    return checkVector(name, catalog, files, task.directory, { ...opts, checks: task.checks })
+  }
   const prefsKey = `settings-v1:${ctx.location.directory}`
   const state = store.read
   const prefs = async () => {
@@ -160,7 +164,7 @@ export function coordinator(ctx) {
   })
   const batcher = createBatcher({
     state, prefs, rootSession, assertLead, catalog, project, runner, verifier, yielder,
-    statusFn: status, maybeCompactLead, leadContextHint,
+    statusFn: status,
   })
 
   async function preferences() {
@@ -202,7 +206,7 @@ export function coordinator(ctx) {
         latest[id] = { ...(latest[id] ?? root), ...patch }
         touch(id)
         return snapshot(latest[id], config, native)
-      })
+      }, id)
       if (enabled) {
         const pinned = routes(config, await models())
         const previous = native.model ?? data(await ctx.model.default())
@@ -232,16 +236,23 @@ export function coordinator(ctx) {
   }
 
   async function run(input, tool, { onSettled } = {}) {
+    tool.signal?.throwIfAborted?.()
     const startSeq = yielder.currentUserSeq(tool.sessionID)
     const { id, replay } = await runner.launch(input, tool, false)
+    tool.signal?.throwIfAborted?.()
     const target = { task_id: id }
     const bgController = new AbortController()
     const bgTool = { ...tool, signal: bgController.signal }
     const work = (async () => {
       let receipt
       if (replay) {
-        await runner.wait(tool.sessionID, bgController.signal, id, status)
-        receipt = await verifier.result(tool.sessionID, target, bgTool)
+        const existingTask = (await state())[tool.sessionID]?.tasks.find((t) => t.id === id)
+        if (existingTask && (existingTask.status === "accepted" || existingTask.delivered)) {
+          await runner.wait(tool.sessionID, bgController.signal, id, status)
+          receipt = await verifier.result(tool.sessionID, target, bgTool)
+        } else {
+          receipt = await verifier.finish(target, bgTool)
+        }
       } else {
         receipt = await verifier.finish(target, bgTool)
       }
@@ -277,22 +288,19 @@ export function coordinator(ctx) {
   async function quick(input, tool) {
     return run({ ...input, files: [input.file], _quick: true }, tool, {
       async onSettled(receipt) {
-        const delta = receipt.changes
-        const file = delta?.files?.[0]
         // Both the operator's per-file check and the Lead's explicit opt-in
-        // are necessary. Never take the shortcut on a repair or partial diff.
-        const required = project?.quickAccept?.[input.file]
-        if (input.auto_accept === true && typeof required === "string" && required !== "python-syntax" &&
-            receipt.status === "review" && receipt.verification === "verified" && receipt.attempts === 1 &&
-            !receipt.blocker && !receipt.peer && receipt.checks.includes(required) && file?.file === input.file &&
-            !file.created && !file.deleted && !file.unavailable &&
-            file.added + file.removed <= 12 && !delta.truncated && !delta.diff.includes("/dev/null")) {
-          await verifier.accept(tool.sessionID, tool.agent, {
-            task_id: receipt.id, revision: receipt.revision,
-            evidence: `Automatic quick acceptance: ${input.file}, +${file.added} -${file.removed}; passed ${receipt.checks.join(", ")}.`,
-          }, true)
-          receipt.status = "accepted"
-          receipt.automatic = true
+        // are necessary. Require affirmative execution evidence in receipt.results.
+        const requiredCheck = project?.quickAccept?.[input.file]
+        if (input.auto_accept === true) {
+          const decision = evaluateQuickAcceptance({ receipt, file: input.file, requiredCheck })
+          if (decision.eligible) {
+            await verifier.accept(tool.sessionID, tool.agent, {
+              task_id: receipt.id, revision: receipt.revision,
+              evidence: decision.evidence,
+            }, true)
+            receipt.status = "accepted"
+            receipt.automatic = true
+          }
         }
         return receipt
       },
@@ -300,6 +308,7 @@ export function coordinator(ctx) {
   }
 
   async function join(input, tool) {
+    tool.signal?.throwIfAborted?.()
     const startSeq = yielder.currentUserSeq(tool.sessionID)
     const root = (await state())[tool.sessionID]
     if (!root?.enabled) return runner.wait(tool.sessionID, tool.signal, input.task_id, status)

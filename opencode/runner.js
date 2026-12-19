@@ -8,9 +8,9 @@ import { contract, revisions } from "./contract.js"
 import { capture, requiresReview } from "./changes.js"
 import { symbolMap } from "./symbols.js"
 import {
-  allTasks, budget, busy, claimed, data, markTaskInterrupted, missing,
-  readProjectContext, reserved, resetTaskForFix, rootOfTask, routeName, sameDirectory, sameModel,
-  scope, sessionOf, taskById, usage, workerFor,
+  allTasks, budget, busy, claimed, data, markTaskInterrupted, markTaskQueued, missing,
+  readProjectContext, readWorkerReport, reserved, resetTaskForFix, rootOfTask, routeName,
+  sameDirectory, sameModel, scope, sessionOf, taskById, usage, workerFor,
 } from "./ledger.js"
 
 export function createRunner({
@@ -52,24 +52,35 @@ export function createRunner({
           const rev = await revisions(task)
           patch.revision = rev.combined
           patch.outputRevision = rev.files
+          patch.fileHashes = rev.fileHashes
+          patch.inputHashes = rev.inputHashes
           patch.needsReview = await requiresReview(task)
         }
         catch { patch.verification = { state: "stale" } }
+        const report = await readWorkerReport(ctx, sessionOf(task))
+        if (report) patch.workerReport = report
       }
       return { task, patch }
     }))
     if (!updates.some(Boolean)) return
-    await store.mutate((ledger, touch) => {
+    await store.mutate((ledger, _touch, draft) => {
       for (const { task, patch } of updates.filter(Boolean)) {
+        const rootID = rootOfTask(ledger, task.id)
+        if (!rootID) continue
+        const preview = taskById(ledger, task.id)
+        if (preview?.attempts !== task.attempts || preview.status !== task.status || rt.launches.has(task.id)) continue
+        draft(rootID)
         const latest = taskById(ledger, task.id)
-        if (latest?.attempts !== task.attempts || latest.status !== task.status || rt.launches.has(task.id)) continue
         Object.assign(latest, patch)
-        touch(rootOfTask(ledger, latest.id))
         if (latest.reviewOf && !active(latest)) {
-          const owner = taskById(ledger, latest.reviewOf)
-          if (owner?.reviewID === latest.id && owner.revision === latest.targetRevision) {
-            owner.peer = latest.status === "reviewed" && latest.verdict ? latest.verdict : { state: "incomplete" }
-            touch(rootOfTask(ledger, owner.id))
+          const ownerRootID = rootOfTask(ledger, latest.reviewOf)
+          if (ownerRootID) {
+            const ownerPreview = taskById(ledger, latest.reviewOf)
+            if (ownerPreview?.reviewID === latest.id && ownerPreview.revision === latest.targetRevision) {
+              draft(ownerRootID)
+              const owner = taskById(ledger, latest.reviewOf)
+              owner.peer = latest.status === "reviewed" && latest.verdict ? latest.verdict : { state: "incomplete" }
+            }
           }
         }
       }
@@ -80,12 +91,13 @@ export function createRunner({
     const sessionID = event?.sessionID
     const inboxID = event?.inboxID
     if (typeof sessionID !== "string" || !sessionID.startsWith("ses_pair")) return
-    await store.mutate((ledger, touch) => {
+    await store.mutate((ledger, _touch, draft) => {
+      const preview = workerFor(ledger, sessionID)
+      if (!preview || !active(preview) || preview.messageID !== inboxID) return
+      draft(rootOfTask(ledger, preview.id))
+      if (preview.reviewOf) draft(rootOfTask(ledger, preview.reviewOf))
       const task = workerFor(ledger, sessionID)
-      if (!task || !active(task) || task.messageID !== inboxID) return
       markTaskInterrupted(ledger, task)
-      touch(rootOfTask(ledger, task.id))
-      if (task.reviewOf) touch(rootOfTask(ledger, task.reviewOf))
     })
   }
 
@@ -139,7 +151,7 @@ export function createRunner({
                     item.previousIdle = refreshed.time.idle
                     touch(parentID)
                   }
-                })
+                }, parentID)
               }
             } catch (error) {
               if (tool.signal.aborted) throw error
@@ -149,10 +161,9 @@ export function createRunner({
       }
       await store.mutate((ledger, touch) => {
         const item = taskById(ledger, task.id)
-        item.created = true
-        item.status = "queued"
+        markTaskQueued(item)
         touch(parentID)
-      })
+      }, parentID)
       tool.signal.throwIfAborted()
       await ctx.session.prompt({
         sessionID: sid, id: task.messageID,
@@ -166,7 +177,7 @@ export function createRunner({
           markTaskInterrupted(ledger, item)
           touch(parentID)
         }
-      })
+      }, parentID)
       throw error
     } finally {
       rt.launches.delete(task.id)
@@ -180,8 +191,10 @@ export function createRunner({
   }
 
   async function launch(input, tool, fix) {
+    tool.signal?.throwIfAborted?.()
     const parentID = tool.sessionID
     const [root, before, currentPrefs] = await Promise.all([rootSession(parentID), state(), prefs()])
+    tool.signal?.throwIfAborted?.()
     const selected = before[parentID]
     assertLead(selected, root, tool.agent)
     const defaultReview = selected.pinned?.defaultReview ?? currentPrefs.defaultReview ?? "lead"
@@ -214,7 +227,7 @@ export function createRunner({
     const warmCandidate = !fix && input.continue_from
       ? afterReconcile?.tasks.find((item) => item.id === input.continue_from && !item.reviewOf && item.created && !item.superseded)
       : null
-    const [inventory, native, child, warmSession, warmUsage, projectContext] = await Promise.all([
+    const [inventory, native, child, warmSession, warmUsage, warmPriorReport, projectContext] = await Promise.all([
       models(),
       rootSession(parentID),
       original
@@ -225,6 +238,7 @@ export function createRunner({
         : null,
       warmCandidate ? session(sessionOf(warmCandidate)).catch(() => null) : null,
       warmCandidate ? contextUsage(sessionOf(warmCandidate)) : undefined,
+      warmCandidate && !warmCandidate.workerReport ? readWorkerReport(ctx, sessionOf(warmCandidate)) : "",
       !fix ? readProjectContext(root.location.directory) : "",
     ])
     modelRef(routeName(selected.pinned.lead), inventory, "Lead")
@@ -296,6 +310,7 @@ export function createRunner({
           needsReview: plan.fields.review === "independent",
         }
         if (canContinue) {
+          if (!warmPrior.workerReport && warmPriorReport) warmPrior.workerReport = warmPriorReport
           warmPrior.superseded = true
           delete warmPrior.projectContextHash
           warmPriorScope = new Set([...(warmPrior.files ?? []), ...(warmPrior.inputs ?? [])])
@@ -319,7 +334,7 @@ export function createRunner({
         rt.launches.set(nextTask.id, true)
         touch(parentID)
         return nextTask
-      })
+      }, parentID)
     } catch (error) {
       if (launchedID) rt.launches.delete(launchedID)
       throw error
@@ -338,7 +353,7 @@ export function createRunner({
         ].join("\n")
       : [
           task.continuedFrom
-            ? `New Pair contract "${task.key}" (continuing warm session; re-read only files modified externally).`
+            ? `New Pair contract "${task.key}" replaces the previous assignment and write scope. Refresh any facts that may have changed.`
             : `Pair task ${task.key}: implement the brief.`,
           `Exact writable files: ${JSON.stringify(task.files)}`,
           ...(task.inputs?.length ? [`Reference files: ${JSON.stringify(task.inputs)}`] : []),
@@ -407,11 +422,12 @@ export function createRunner({
     if (tool.agent !== workerAgent || !["scope", "decision", "environment"].includes(reason)) {
       throw new PairError("Only an active worker may report a blocker.")
     }
-    return store.mutate((ledger, touch) => {
+    return store.mutate((ledger, _touch, draft) => {
+      const preview = workerFor(ledger, tool.sessionID)
+      if (!preview || !active(preview)) throw new PairError("Worker is no longer active.")
+      draft(rootOfTask(ledger, preview.id))
       const task = workerFor(ledger, tool.sessionID)
-      if (!task || !active(task)) throw new PairError("Worker is no longer active.")
       task.blocker = reason
-      touch(rootOfTask(ledger, task.id))
       return "Blocker recorded. Stop work and report what the Lead must resolve."
     })
   }

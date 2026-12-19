@@ -161,7 +161,11 @@ test("GUI saveSettings sends strict allowlist payload, queues rapid worker saves
               maxFixes: 2,
               // Legacy / unexpected extra properties that must be stripped before RPC save
               unknownLegacyProp: true,
-              models: [{ route: "p/worker", name: "Worker", variants: ["high", "max"] }, { route: "p/other", name: "Other", variants: ["max"] }],
+              models: [
+                { route: "p/lead", name: "Lead", variants: ["high"] },
+                { route: "p/worker", name: "Worker", variants: ["high", "max"] },
+                { route: "p/other", name: "Other", variants: ["max"] },
+              ],
               directory: "/repo",
             },
           },
@@ -237,11 +241,67 @@ test("GUI queues status refresh triggered while a prior refresh is already in fl
   assert.equal(statusCalls, 2)
 })
 
+test("GUI first-time setup allows editing both Lead and Worker in one draft when defaults are unavailable", async (t) => {
+  const saves = []
+  const gui = loadGui(t, {
+    async rpcHandler(_plugin, method, input) {
+      if (method === "status") return { ok: true, json: { output: { enabled: false, busy: false, pending: 0, tasks: [] } } }
+      if (method === "prompts") return { ok: true, json: { output: { pinned: false, prompts: { lead: "L", worker: "W", reviewer: "R" } } } }
+      if (method === "settings") {
+        return {
+          ok: true,
+          json: {
+            output: {
+              revision: 0,
+              defaultReview: "lead",
+              lead: "openai/gpt-6.3-astra#high",
+              worker: "deepseek/deepseek-flash#high",
+              reviewer: "",
+              leadNote: "",
+              workerNote: "",
+              maxParallel: 3,
+              maxAttempts: 8,
+              maxFixes: 2,
+              models: [
+                { route: "p/lead", name: "Lead", variants: [] },
+                { route: "p/worker", name: "Worker", variants: [] },
+              ],
+              directory: "/repo",
+            },
+          },
+        }
+      }
+      if (method === "save") {
+        saves.push(input)
+        return { ok: true, json: { output: { ...input, revision: 1 } } }
+      }
+      return { ok: false, error: `unexpected ${method}` }
+    },
+  })
+
+  gui.commands.settings.run()
+  await new Promise((r) => setTimeout(r, 20))
+  let tree = gui.pages["pair-mode"].def.render()
+  findNode(tree, (n) => n?.__ui === "select" && n.args?.[0]?.key === "lead-model-select").args[0].onChange({ value: "p/lead" })
+  tree = gui.pages["pair-mode"].def.render()
+  findNode(tree, (n) => n?.__ui === "select" && n.args?.[0]?.key === "worker-model-select").args[0].onChange({ value: "p/worker" })
+  // Must NOT attempt an immediate save against the unavailable default Lead route
+  assert.equal(saves.length, 0)
+  tree = gui.pages["pair-mode"].def.render()
+  const saveBtn = findNode(tree, (n) => n?.__ui === "button" && n.args?.[0]?.key === "save-settings-btn")
+  assert.equal(saveBtn.args[0].disabled, false)
+  saveBtn.args[0].onPress()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(saves.length, 1)
+  assert.equal(saves[0].lead, "p/lead")
+  assert.equal(saves[0].worker, "p/worker")
+})
+
 test("bundled server.js is fresh relative to source modules and omits legacy pair_smart_fix", () => {
   const bundlePath = join(dir, "server.js")
   const bundleStat = statSync(bundlePath)
   const sources = [
-    "plugin.js", "setup.js", "coordinator.js", "ledger.js", "store.js", "yield.js", "runner.js",
+    "plugin.js", "setup.js", "coordinator.js", "ledger.js", "store.js", "acceptance.js", "yield.js", "runner.js",
     "verify.js", "batch.js", "contract.js", "policy.js", "changes.js", "shaping.js",
     "symbols.js", "context.js", "prompts.js", "rpc.js",
   ]

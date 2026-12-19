@@ -174,6 +174,7 @@ test("python-tests discovers *_test.py siblings and staticCheckConfig ignores dy
   writeFileSync(join(directory, "extra.py"), "x = 2\n", "utf8")
   writeFileSync(join(directory, "extra_test.py"), "import unittest\n", "utf8")
   assert.deepEqual(discoverPythonTests(directory, ["popup_commands.py"]), ["test_popup_commands.py"])
+  assert.deepEqual(discoverPythonTests(directory, ["popup_commands.py", "./test_popup_commands.py"]), ["test_popup_commands.py"])
   assert.deepEqual(discoverPythonTests(directory, ["extra.py"]), ["extra_test.py"])
   // Declared new test file not yet on disk is included when includePending=true
   assert.deepEqual(discoverPythonTests(directory, ["new_mod.py", "test_new_mod.py"], { includePending: true }), ["test_new_mod.py"])

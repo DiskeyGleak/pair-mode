@@ -65,7 +65,10 @@ export function createYieldManager(ctx) {
     const onToolAbort = () => {
       if (!yielded) bgController.abort()
     }
-    if (!yielded) toolSignal?.addEventListener?.("abort", onToolAbort, { once: true })
+    if (!yielded) {
+      if (toolSignal?.aborted) bgController.abort()
+      else toolSignal?.addEventListener?.("abort", onToolAbort, { once: true })
+    }
 
     bgControllers.add(bgController)
     const tracked = workPromise

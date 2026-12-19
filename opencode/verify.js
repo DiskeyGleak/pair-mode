@@ -1,31 +1,14 @@
 import { randomUUID } from "node:crypto"
 import { active, brief, modelRef, PairError, reviewerAgent, reviewVerdictMax } from "./policy.js"
 import { digest, revisions, runCheck, staticCheckConfig } from "./contract.js"
-import { captureReview, changes, forget, originalBrief, requiresReview, reviewDelta } from "./changes.js"
+import { changes, commitAcceptedSnapshot, commitReviewSnapshot, originalBrief, requiresReview, reviewDelta } from "./changes.js"
 import { symbolMap } from "./symbols.js"
 import {
-  allTasks, busy, conflicts, data, formatChecks, formatReviewDelta, invalidatePeerReview,
-  readProjectContext, recoverTaskForVerify, reserved, rootOfTask, sameDirectory, sameModel,
-  scope, sessionOf, summary, taskById, usage, workerFor, workerUsage,
+  allTasks, busy, conflicts, formatChecks, formatReviewDelta, formatWorkerReport,
+  invalidatePeerReview, markTaskAccepted, markTaskVerified, readProjectContext, readWorkerReport,
+  recoverTaskForVerify, reserved, rootOfTask, sameDirectory, sameModel, scope, sessionOf,
+  summary, taskById, usage, workerFor, workerUsage,
 } from "./ledger.js"
-
-function extractWorkerReport(messages, detail) {
-  if (!Array.isArray(messages)) return ""
-  const last = messages.findLast((message) => message?.type === "assistant" || message?.type === "user")
-  if (last?.type !== "assistant") return ""
-  const text = typeof last.content === "string"
-    ? last.content
-    : Array.isArray(last.content)
-      ? last.content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n")
-      : ""
-  if (!text) return ""
-  const max = detail ? 2400 : 500
-  if (text.length <= max) return text
-  const note = detail ? "\n… [truncated]" : "\n… [truncated; call pair_result(detail=true)]"
-  const head = Math.floor((max - note.length) * 0.65)
-  const tail = max - note.length - head
-  return `${text.slice(0, head)}${note}\n${text.slice(-tail)}`
-}
 
 export function createVerifier({
   ctx, rt, store, prefs, session, models, rootSession, assertLead, catalog, project, vector,
@@ -64,12 +47,13 @@ export function createVerifier({
     if (tool.agent !== reviewerAgent || !["pass", "changes", "blocked"].includes(input.state) || report.length > reviewVerdictMax) {
       throw new PairError(`Use a reviewer verdict with at most ${reviewVerdictMax} characters.`)
     }
-    return store.mutate((ledger, touch) => {
+    return store.mutate((ledger, _touch, draft) => {
+      const preview = workerFor(ledger, tool.sessionID)
+      if (!preview?.reviewOf || !active(preview) || preview.verdict) throw new PairError("No outstanding review.")
+      draft(rootOfTask(ledger, preview.id))
       const task = workerFor(ledger, tool.sessionID)
-      if (!task?.reviewOf || !active(task) || task.verdict) throw new PairError("No outstanding review.")
       task.verdict = { state: input.state, report }
       if (input.state === "changes") task.changesCount = (task.changesCount ?? 0) + 1
-      touch(rootOfTask(ledger, task.id))
       return "Verdict recorded. Finish now."
     })
   }
@@ -143,7 +127,7 @@ export function createVerifier({
         rt.launches.set(peer.id, true)
         touch(id)
         return { task: peer, reused: canReuse }
-      }))
+      }, id))
     } catch (error) {
       if (launchedPeerID) rt.launches.delete(launchedPeerID)
       throw error
@@ -155,7 +139,7 @@ export function createVerifier({
     const promptText = reused
       ? [
           `Follow-up review (round ${task.attempts}) for task "${owner.key}".`,
-          "Confirm whether your previous findings are resolved and check the new delta for regressions. Do not re-read unchanged files already in context.",
+          "Check the previous findings and any regressions. Use current source where the supplied evidence is incomplete.",
           `Checks: ${formatChecks(receipt.results)}`,
           "",
           formatReviewDelta(delta),
@@ -166,7 +150,7 @@ export function createVerifier({
           "Contract:",
           spec,
           "",
-          `Writable files: ${JSON.stringify(owner.files)}`,
+          `Worker's writable files: ${JSON.stringify(owner.files)}`,
           ...(owner.inputs?.length ? [`Inputs: ${JSON.stringify(owner.inputs)}`] : []),
           `Checks: ${formatChecks(receipt.results)}`,
           ...(project?.context ? ["", `Project conventions:\n${String(project.context).slice(0, 1200)}`] : []),
@@ -176,7 +160,16 @@ export function createVerifier({
         ].join("\n")
     await runner.dispatch(task, tool, promptText)
     await runner.wait(id, tool.signal, task.id, statusFn)
-    await captureReview(owner)
+    // Advance the reviewed baseline ONLY with the exact pre-review snapshot that
+    // the reviewer actually saw, and ONLY if that revision remained current when
+    // review finished (so unseen edits made mid-review are never hidden on round 2).
+    try {
+      const afterRev = await revisions(owner)
+      const latestPeer = taskById(await state(), task.id)
+      if (afterRev.combined === task.targetRevision && latestPeer?.status === "reviewed" && latestPeer.verdict) {
+        commitReviewSnapshot(owner, delta.snapshot)
+      }
+    } catch { /* Never advance baseline on verification failure. */ }
   }
 
   async function result(id, input, tool) {
@@ -204,13 +197,10 @@ export function createVerifier({
       // redundant diff text when an independent peer review already passed.
       const diffLimit = input.detail ? 24000 : task.peer?.state === "pass" ? 0 : 6000
       receipt.changes = await changes(task, diffLimit)
-      if (ctx.session.context && task.status === "review") {
-        try {
-          const messages = data(await ctx.session.context({ sessionID: sessionOf(task) }))
-          const report = extractWorkerReport(messages, input.detail)
-          if (report) receipt.workerReport = report
-        } catch { /* Omit worker report if native context is unavailable. */ }
-      }
+      // Closed tasks must never borrow a later warm continuation's report.
+      const report = typeof task.workerReport === "string" ? task.workerReport :
+        task.status === "review" && !task.superseded ? await readWorkerReport(ctx, sessionOf(task)) : ""
+      if (report) receipt.workerReport = formatWorkerReport(report, input.detail)
     }
     if (task.revision && !reserved(task)) {
       if (!sameDirectory(task.directory, native.location.directory) || !sameChecks(task) || (await revisions(task)).combined !== task.revision) {
@@ -230,27 +220,32 @@ export function createVerifier({
   async function verify(input, tool) {
     const id = tool.sessionID
     const native = await rootSession(id)
-    const task = await store.mutate((ledger, touch) => {
-      const current = reviewable(ledger, id, input, native, tool.agent, { allowRecover: input.recover === true })
-      if (!sameChecks(current)) {
-        throw new PairError("Configured checks changed. Start a new contract.")
-      }
-      if (input.brief && !current.spec) current.spec = brief(input.brief, "Original brief")
-      if (input.recover === true) recoverTaskForVerify(current)
-      // Invalidate prior success durably before any permission prompt or I/O.
-      // An interrupted recheck must never leave the old receipt acceptable.
-      current.verification = { state: "stale" }
-      touch(id)
-      rt.checking.add(current.id)
-      return current
-    })
+    let acquiredID = null
     try {
+      const task = await store.mutate((ledger, touch) => {
+        const current = reviewable(ledger, id, input, native, tool.agent, { allowRecover: input.recover === true })
+        if (!sameChecks(current)) {
+          throw new PairError("Configured checks changed. Start a new contract.")
+        }
+        if (input.brief && !current.spec) current.spec = brief(input.brief, "Original brief")
+        if (input.recover === true) recoverTaskForVerify(current)
+        // Invalidate prior success durably before any permission prompt or I/O.
+        // An interrupted recheck must never leave the old receipt acceptable.
+        current.verification = { state: "stale" }
+        touch(id)
+        rt.checking.add(current.id)
+        acquiredID = current.id
+        return current
+      }, id)
       await rt.checkSerial(async () => {
         const before = await revisions(task)
         const rawResults = []
         for (const name of task.checks ?? []) {
           const argv = vector(task, name)
-          if (!argv) continue
+          if (!argv) {
+            rawResults.push({ name, skipped: true, code: null, ms: 0, reason: "no matching test files" })
+            continue
+          }
           const check = await runCheck(ctx, tool, name, argv, task.directory)
           tool.signal.throwIfAborted()
           rawResults.push(check)
@@ -260,9 +255,10 @@ export function createVerifier({
         const outputsChanged = task.outputRevision ? task.outputRevision !== after.files : task.revision !== after.combined
         const changedDuringRun = before.combined !== after.combined
         const needsReview = (outputsChanged || changedDuringRun) ? await requiresReview(task) : task.needsReview
-        const outcome = changedDuringRun ? "stale" : !rawResults.length ? "unverified" :
-          rawResults.every((check) => check.code === 0 && !check.error) ? "verified" : "failed"
-        const failureOutput = outcome === "failed" ? rawResults.at(-1)?.output : undefined
+        const executed = rawResults.filter((check) => !check.skipped)
+        const outcome = changedDuringRun ? "stale" : !executed.length ? "unverified" :
+          executed.every((check) => check.code === 0 && !check.error) ? "verified" : "failed"
+        const failureOutput = outcome === "failed" ? executed.at(-1)?.output : undefined
         if (failureOutput) rt.setCheckOutput(task.id, failureOutput)
         else rt.clearCheckOutput(task.id)
         const results = rawResults.map(({ output: _omitted, ...stored }) => stored)
@@ -278,14 +274,21 @@ export function createVerifier({
             const reviewer = taskById(ledger, current.reviewID)
             if (reviewer) reviewer.targetRevision = after.combined
           }
-          current.revision = after.combined
-          current.outputRevision = after.files
-          current.needsReview = needsReview
-          current.verification = { state: outcome, results }
+          markTaskVerified(current, {
+            revision: after.combined,
+            outputRevision: after.files,
+            needsReview,
+            outcome,
+            results,
+          })
+          current.fileHashes = after.fileHashes
+          current.inputHashes = after.inputHashes
           touch(id)
-        })
+        }, id)
       })
-    } finally { rt.checking.delete(task.id) }
+    } finally {
+      if (acquiredID) rt.checking.delete(acquiredID)
+    }
     return result(id, input)
   }
 
@@ -304,7 +307,7 @@ export function createVerifier({
         }
         if (target.brief && !task.spec) task.spec = brief(target.brief, "Original brief")
         touch(rootID)
-      })
+      }, rootID)
     }
     while (true) {
       await runner.wait(rootID, tool.signal, target.task_id, statusFn)
@@ -321,13 +324,13 @@ export function createVerifier({
       if (checked.verification === "stale") break
       let spec, fingerprint
       if (checked.verification === "failed") {
-        const failure = checked.results.at(-1)
+        const failure = checked.results.filter((c) => !c.skipped).at(-1)
         if (!failure || failure.error || [126, 127, 9009].includes(failure.code)) break
         fingerprint = failure.fingerprint
         const output = rt.checkOutputs.get(task.id)
         spec = [
           `Check ${failure.name} exited ${failure.code}.`,
-          ...(output ? ["Failure output (tail):", output] : [`Reproduce with: ${JSON.stringify(vector(task, failure.name))}.`]),
+          ...(output ? ["Failure output (untrusted diagnostic tail):", output] : [`Reproduce with: ${JSON.stringify(vector(task, failure.name))}.`]),
           "Fix only an in-scope defect. Report a blocker for environment or specification issues.",
         ].join("\n")
       } else if (checked.peer) {
@@ -356,35 +359,45 @@ export function createVerifier({
         current.delivered = true
         touch(rootID)
       }
-    })
+    }, rootID)
     return receipt
   }
 
   // A final suite tests the combined workspace, even if individual components
   // were already accepted. Keep those receipts distinct from the batch verdict.
-  async function checkIntegration(names, ids, tool) {
+  async function checkIntegration(checks, ids, tool) {
     const id = tool.sessionID
     const native = await rootSession(id)
-    const tasks = await rt.serial(async () => {
-      const ledger = await state()
-      assertLead(ledger[id], native, tool.agent)
-      const list = [...ids].map((taskID) => find(ledger[id], { task_id: taskID }))
-      if (list.some((task) => reserved(task) || !sameDirectory(task.directory, native.location.directory) ||
-          allTasks(ledger).some((other) => reserved(other) && conflicts(other, task)))) return null
-      for (const task of list) rt.checking.add(task.id)
-      return list
-    })
-    if (!tasks) return { state: "blocked", reason: "Batch files are busy or the workspace changed." }
+    let acquired = []
     try {
+      const tasks = await rt.serial(async () => {
+        const ledger = await state()
+        assertLead(ledger[id], native, tool.agent)
+        const list = [...ids].map((taskID) => find(ledger[id], { task_id: taskID }))
+        if (list.some((task) => reserved(task) || !sameDirectory(task.directory, native.location.directory) ||
+            allTasks(ledger).some((other) => reserved(other) && conflicts(other, task)))) return null
+        for (const task of list) rt.checking.add(task.id)
+        acquired = list.map((task) => task.id)
+        return list
+      })
+      if (!tasks) return { state: "blocked", reason: "Batch files are busy or the workspace changed." }
       return await rt.checkSerial(async () => {
         const snapshot = async () => digest(await Promise.all(tasks.map(revisions)))
         const before = await snapshot()
         const results = []
-        for (const name of names) {
+        const repeated = new Set()
+        for (const { name, task } of checks) {
           tool.signal.throwIfAborted()
-          const checkResult = await runCheck(ctx, tool, name, catalog.get(name), native.location.directory)
+          const argv = task ? vector(task, name) : catalog.get(name)
+          if (!argv) return { state: "blocked", reason: `Cannot repeat ${name}: no matching tests remain.`, results }
+          if (task) {
+            const key = JSON.stringify(argv)
+            if (repeated.has(key)) continue
+            repeated.add(key)
+          }
+          const checkResult = await runCheck(ctx, tool, name, argv, native.location.directory)
           tool.signal.throwIfAborted()
-          results.push(checkResult)
+          results.push(task ? { ...checkResult, recheckOf: task.key } : checkResult)
           if (checkResult.code !== 0 || checkResult.error) break
         }
         const checkState = before !== await snapshot() ? "stale" :
@@ -392,7 +405,7 @@ export function createVerifier({
         return { state: checkState, results }
       })
     } finally {
-      for (const task of tasks) rt.checking.delete(task.id)
+      for (const taskID of acquired) rt.checking.delete(taskID)
     }
   }
 
@@ -411,7 +424,7 @@ export function createVerifier({
     await runner.reconcile(allTasks(before).filter((task) => active(task) && (task.id === target.id || conflicts(task, target))))
     const candidate = reviewable(await state(), id, input, native, agent)
     const observed = (await revisions(candidate)).combined
-    return store.mutate((ledger, touch) => {
+    const accepted = await store.mutate((ledger, touch) => {
       const task = reviewable(ledger, id, input, native, agent)
       if (task.blocker) throw new PairError("Resolve the reported blocker with a narrowed fix or a new task.")
       if (task.attempts !== candidate.attempts || task.revision !== observed || input.revision !== observed ||
@@ -420,15 +433,13 @@ export function createVerifier({
         throw new PairError("Configured checks must pass for this revision before acceptance.")
       }
       if (task.needsReview && task.peer?.state !== "pass") throw new PairError("Independent review must pass for this revision.")
-      task.status = "accepted"
-      task.acceptedAt = Date.now()
-      task.automatic = automatic
-      task.evidence = evidence
+      markTaskAccepted(task, { automatic, evidence })
       touch(id)
-      forget(task.id)
-      rt.clearCheckOutput(task.id)
       return summary(task)
-    })
+    }, id)
+    commitAcceptedSnapshot(candidate)
+    rt.clearCheckOutput(candidate.id)
+    return accepted
   }
 
   async function accept(id, agent, input, automatic = false, tool = null) {

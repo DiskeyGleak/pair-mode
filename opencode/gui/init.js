@@ -31,6 +31,14 @@ function splitRoute(route) {
   return idx === -1 ? [raw, ""] : [raw.slice(0, idx), raw.slice(idx + 1)]
 }
 
+function isRouteAvailable(route, catalog) {
+  if (!route || !Array.isArray(catalog)) return false
+  const [modelRoute, variant] = splitRoute(route)
+  const item = catalog.find((entry) => entry.route === modelRoute)
+  if (!item) return false
+  return !variant || (item.variants ?? []).includes(variant)
+}
+
 function usageText(t, info) {
   if (!info) return "—"
   const usd = Number.isFinite(info.cost) ? `$${info.cost.toFixed(4)}` : "—"
@@ -176,10 +184,18 @@ module.exports = plugin.defineWindow((ctx) => {
     const base = currentFields()
     if (!base) return
     if (key === "worker") {
-      if (value !== configuration?.worker) {
-        void saveSettings(value)
+      // Immediate worker save only succeeds when the saved Lead and Reviewer
+      // routes are already valid in the catalog; during first-time setup with
+      // unavailable defaults, keep worker in draft so both routes save together.
+      const catalog = configuration?.models ?? []
+      const savedLeadValid = isRouteAvailable(configuration?.lead, catalog)
+      const savedReviewerValid = !configuration?.reviewer || isRouteAvailable(configuration.reviewer, catalog)
+      if (savedLeadValid && savedReviewerValid) {
+        if (value !== configuration?.worker) {
+          void saveSettings(value)
+        }
+        return
       }
-      return
     }
     draft = { ...base, [key]: value }
     notify()
@@ -372,6 +388,9 @@ module.exports = plugin.defineWindow((ctx) => {
         settingsError = failure(promptError)
       }
     } catch (error) {
+      if (hasWorkerOverride) {
+        draft = { ...(draft || configuration), worker: workerOverride }
+      }
       settingsError = failure(error)
     } finally {
       settingsSaving = false

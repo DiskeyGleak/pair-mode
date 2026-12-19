@@ -5,18 +5,22 @@ import { basename, dirname, join, relative, resolve } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { brief, fileScope, PairError, taskKey } from "./policy.js"
 
-const isPythonTestFile = (file) => /(?:^|[\\/])(?:test_[^\\/]+|[^\\/]+_test)\.py$/i.test(file)
+export const isPythonTestFile = (file) => /(?:^|[\\/])(?:test_[^\\/]+|[^\\/]+_test)\.py$/i.test(file)
 const normCompare = (value) => {
   const clean = value.replaceAll("\\", "/").replace(/^\.\//, "")
   return process.platform === "win32" ? clean.toLowerCase() : clean
 }
 
 export function discoverPythonTests(directory, files, { includePending = false } = {}) {
-  const found = new Set()
+  const found = new Map()
+  const add = (file) => {
+    const key = normCompare(directory ? relative(directory, resolve(directory, file)) : file)
+    if (!found.has(key)) found.set(key, file)
+  }
   for (const file of files) {
     if (!/\.py$/i.test(file)) continue
     if (isPythonTestFile(file)) {
-      if (includePending || !directory || existsSync(resolve(directory, file))) found.add(file)
+      if (includePending || !directory || existsSync(resolve(directory, file))) add(file)
       continue
     }
     if (!directory) continue
@@ -30,10 +34,10 @@ export function discoverPythonTests(directory, files, { includePending = false }
     ]
     for (const candidate of candidates) {
       const normalized = candidate.replaceAll("\\", "/")
-      if (existsSync(resolve(directory, normalized))) found.add(normalized)
+      if (existsSync(resolve(directory, normalized))) add(normalized)
     }
   }
-  return [...found]
+  return [...found.values()]
 }
 
 // Only subtract whole modules run by an equivalent unittest command in this
@@ -167,9 +171,13 @@ export function contract(input, directory, catalog, checkFor = {}, defaultReview
     }
     if (selected.length > 8) throw new PairError("Choose up to eight named checks explicitly for this scope.")
   }
+  // An explicitly requested unittest run can reuse a shared read-only suite.
+  // Default discovery must not start executing arbitrary reference modules.
+  const testInputs = checks.includes("python-tests") ? inputs.filter(isPythonTestFile) : []
   const checkConfig = staticCheckConfig(catalog, selected, files)
-  const fingerprint = digest({ key, paths, readPaths, checks: selected, checkConfig, spec, review })
-  return { spec, fields: { key, files, paths, inputs, readPaths, checks: selected, checkConfig, request, fingerprint, review } }
+  const sharedTests = testInputs.length ? { testInputs } : {}
+  const fingerprint = digest({ key, paths, readPaths, checks: selected, checkConfig, spec, review, ...sharedTests })
+  return { spec, fields: { key, files, paths, inputs, readPaths, checks: selected, checkConfig, request, fingerprint, review, ...sharedTests } }
 }
 
 // Hash exact working files (including untracked files and absent paths).
@@ -191,16 +199,27 @@ async function hashFiles(directory, files, expected) {
   return hashes
 }
 
+export async function fileDigests(directory, files, expected) {
+  const hashes = await hashFiles(directory, files, expected)
+  const map = new Map()
+  for (let i = 0; i < expected.length; i++) map.set(expected[i], hashes[i])
+  return map
+}
+
 export async function revisions(task) {
-  const fileHashes = await hashFiles(task.directory, task.files, task.paths)
+  const fileHashList = await hashFiles(task.directory, task.files, task.paths)
   const inputFiles = task.inputs ?? []
   const inputExpected = task.readPaths ?? []
-  const inputHashes = inputFiles.length ? await hashFiles(task.directory, inputFiles, inputExpected) : []
+  const inputHashList = inputFiles.length ? await hashFiles(task.directory, inputFiles, inputExpected) : []
   const expected = [...task.paths, ...inputExpected]
+  const fileHashes = Object.fromEntries(task.paths.map((path, i) => [path, fileHashList[i]]))
+  const inputHashes = Object.fromEntries(inputExpected.map((path, i) => [path, inputHashList[i]]))
   return {
-    combined: digest([expected, [...fileHashes, ...inputHashes]]),
-    files: digest([task.paths, fileHashes]),
-    inputs: digest([inputExpected, inputHashes]),
+    combined: digest([expected, [...fileHashList, ...inputHashList]]),
+    files: digest([task.paths, fileHashList]),
+    inputs: digest([inputExpected, inputHashList]),
+    fileHashes,
+    inputHashes,
   }
 }
 
@@ -244,11 +263,11 @@ export async function runCheck(ctx, tool, name, argv, directory) {
         ? "timeout"
         : signal.aborted ? "stopped" : error || killed
       // Prevent empty unittest runs ("Ran 0 tests ... OK") from falsely passing behavioral checks.
-      const zeroTests = name === "python-tests" && code === 0 && !problem && /\bRan 0 tests?\b/.test(tail)
-      const effectiveCode = zeroTests ? 1 : code
-      const excerpt = effectiveCode !== 0 && tail.trim()
-        ? (zeroTests ? `${tail.trim()}\n[Pair] python-tests executed 0 tests; add unittest.TestCase test methods.` : tail.trim())
-        : (zeroTests ? "[Pair] python-tests executed 0 tests; add unittest.TestCase test methods." : undefined)
+      const zeroTests = name === "python-tests" && (code === 0 || code === 5) && !problem && /\bRan 0 tests?\b/.test(tail)
+      const effectiveCode = zeroTests && code === 0 ? 1 : code
+      const excerpt = zeroTests
+        ? `${tail.trim()}\n[Pair] python-tests executed 0 tests. Check unittest discovery or report a runner mismatch; do not create a replacement script.`
+        : effectiveCode !== 0 && tail.trim() ? tail.trim() : undefined
       done({
         name, code: effectiveCode, ms: Date.now() - start,
         ...(problem ? { error: problem } : {}),

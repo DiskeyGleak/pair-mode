@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -59,7 +59,11 @@ async function pluginFixture(t, options = {}) {
     options: { lead: "p/lead#high", worker: "p/worker#high", ...options },
     storage: {
       get: (key) => structuredClone(store.get(key)),
-      set: (key, value) => store.set(key, structuredClone(value)),
+      set: (key, value) => {
+        if (value == null) throw new Error("SQLiteError: NOT NULL constraint failed: kv.value")
+        store.set(key, structuredClone(value))
+      },
+      remove: (key) => { store.delete(key) },
     },
     model: { list: () => models },
     permission: {
@@ -282,18 +286,20 @@ test("inbox event loop survives malformed events and still processes subsequent 
   await new Promise((r) => setTimeout(r, 20))
 })
 
-test("execute.after triggers Lead compaction on completed batch/accept and /pair command reports prompts and errors", async (t) => {
+test("Lead compaction waits for acceptance or idle after a batch and /pair reports prompts and errors", async (t) => {
   const { hooks, commands, synthetics, callRpc, getCompacted } = await pluginFixture(t)
   await callRpc("setEnabled", { sessionID: "sesA", enabled: true })
 
-  // execute.after on pair_batch with ok=true + contextHint triggers maybeCompactLead
-  await hooks.tool.get("execute.after")({
+  const completed = {
     sessionID: "sesA",
     agent: "build",
     tool: "pair_batch",
     status: "completed",
     result: { content: JSON.stringify({ ok: true, contextHint: "Lead context is ~240K tokens." }) },
-  })
+  }
+  await hooks.tool.get("execute.after")(completed)
+  assert.equal(getCompacted(), 0)
+  await hooks.tool.get("execute.after")({ ...completed, tool: "pair_accept" })
   assert.equal(getCompacted(), 1)
 
   // /pair prompts and invalid /pair arg
@@ -309,9 +315,55 @@ test("execute.after triggers Lead compaction on completed batch/accept and /pair
 })
 
 
+test("injected role prompts match /pair prompts, honor configured review and keep the Lead prefix stable on first delegation", async (t) => {
+  const { directory, ctx, hooks, tools, sessions, callRpc, commands, synthetics, toolCtx, finish } =
+    await pluginFixture(t, { defaultReview: "independent", workerNote: "Use the existing test suite." })
+  await callRpc("setEnabled", { sessionID: "sesA", enabled: true })
+  const livePrompt = async (sessionID) => {
+    const { agent, model } = sessions.get(sessionID)
+    const event = { sessionID, agent, model, tools: Object.fromEntries(tools), system: [] }
+    await hooks.session.get("context")(event)
+    return event.system.at(-1).text
+  }
+  const lead = await livePrompt("sesA")
+  assert.match(lead, /create \.pair\/context\.md yourself before launching the first Worker/)
+  assert.match(lead, /Default review=independent/)
+  assert.doesNotMatch(tools.get("pair_run").description, /Default review is Lead|lowest cost/i)
+
+  // Simulate the Lead using the allowed native write before the first task.
+  await hooks.tool.get("execute.before")({ ...toolCtx(), tool: "write", input: { filePath: ".pair/context.md" } })
+  mkdirSync(join(directory, ".pair"))
+  writeFileSync(join(directory, ".pair", "context.md"), "Shared fact: lookup returns null for missing keys.")
+  assert.equal(await livePrompt("sesA"), lead)
+  await commands.get("pair").execute({ sessionID: "sesA", prompt: { text: "prompts" } })
+  const displayed = synthetics.at(-1).text
+  assert.ok(displayed.includes(lead))
+  const seen = new Set()
+  ctx.session.wait = async ({ sessionID }) => {
+    const { agent } = sessions.get(sessionID)
+    const prompt = await livePrompt(sessionID)
+    seen.add(agent)
+    assert.ok(displayed.includes(prompt))
+    assert.match(prompt, /Reference only\.[\s\S]*Shared fact:/)
+    if (agent === reviewerAgent) {
+      assert.match(prompt, /baseline or context is missing/)
+      await tools.get("pair_verdict").execute({ state: "pass", report: "Verified lookup." }, toolCtx(sessionID, agent))
+    } else {
+      assert.match(prompt, /Use the existing test suite\./)
+      writeFileSync(join(directory, "lookup.js"), "export const lookup = () => null\n")
+    }
+    finish(sessionID)
+  }
+  const result = await tools.get("pair_run").execute({
+    task_key: "lookup", request_id: "lookup-1", files: ["lookup.js"],
+    objective: "Handle missing keys", constraints: "No dependencies", acceptance: "Empty catalog returns null",
+  }, toolCtx())
+  assert.equal(JSON.parse(result.content).peer, "pass")
+  assert.deepEqual(seen, new Set([workerAgent, reviewerAgent]))
+})
+
 test("session.context hook hydrates deduplicated .pair/context.md for active workers with zero steady-state storage reads", async (t) => {
   const { directory, ctx, hooks, tools, sessions, callRpc, toolCtx } = await pluginFixture(t)
-  const { mkdirSync } = await import("node:fs")
   mkdirSync(join(directory, ".pair"), { recursive: true })
   const ctxText = "# Deduplicated Project Context\nUse strict types."
   writeFileSync(join(directory, ".pair", "context.md"), ctxText, "utf8")
